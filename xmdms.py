@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import ssl
 import struct
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from urllib.parse import quote
 from PySide6.QtCore import (
     QAbstractTableModel,
     QDate,
+    QDateTime,
     QEvent,
     QIODevice,
     QModelIndex,
@@ -58,6 +60,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractItemView,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -66,6 +69,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QGraphicsScene,
     QGraphicsView,
@@ -81,6 +85,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -2255,6 +2260,14 @@ class NetipThread(QThread):
             if action == "sync_time":
                 self.applied.emit({"SyncTime": camera.set_time()})
                 return
+            if action == "capabilities":
+                self.progress.emit("Fetching SystemFunction")
+                try:
+                    value = camera.get_command("SystemFunction", 1360)
+                except Exception as error:
+                    value = {"Error": str(error)}
+                self.fetched.emit({"system_function": value})
+                return
             if action == "ptz_control":
                 command = str(self._changes.get("command") or "").strip()
                 if not command:
@@ -3193,17 +3206,55 @@ class NetipAlarmThread(QThread):
                     pass
 
 
+def build_playback_payload(action, channel, stream_type, mode, filename,
+                           begin, end, value=0):
+    """Build the flat/nested OPPlayBack body used by playback and downloads."""
+    mode = "ByTime" if str(mode or "").lower() == "bytime" else "ByName"
+    if mode == "ByTime":
+        filename = ""
+    params = {
+        "PlayMode": mode,
+        "StreamType": stream_type,
+        "Value": value,
+        "TransMode": "TCP",
+        "Channel": int(channel),
+        "StartTime": begin,
+        "BeginTime": begin,
+        "EndTime": end,
+    }
+    if filename:
+        params["FileName"] = filename
+    body = {
+        "Action": action,
+        "Channel": int(channel),
+        "StreamType": stream_type,
+        "PlayMode": mode,
+        "Value": value,
+        "TransMode": "TCP",
+        "Parameter": params,
+        "StartTime": begin,
+        "BeginTime": begin,
+        "EndTime": end,
+    }
+    if filename:
+        body["FileName"] = filename
+    return {"Name": "OPPlayBack", "OPPlayBack": body}
+
+
 class NetipVideoThread(QThread):
     status = Signal(str)
     stats = Signal(str)
     failed = Signal(str)
     keyframe = Signal()
     alarm = Signal(dict)
+    playback_started = Signal()
+    playback_finished = Signal()
+    playback_progress = Signal(int, int)
     MEDIA_TYPES = {0: "jpeg", 1: "mpeg4", 2: "h264", 3: "h265"}
 
     def __init__(self, address, username, password, sink, cloud_id="", rps=True,
                  port=34567, stream="Main", channel=0, parent=None,
-                 audio_sink=None, no_md5=False):
+                 audio_sink=None, no_md5=False, playback=None):
         super().__init__(parent)
         self._address = address
         self._username = username
@@ -3232,6 +3283,23 @@ class NetipVideoThread(QThread):
         self._win_start = 0.0
         self._win_frames = 0
         self._win_bytes = 0
+        self._playback = dict(playback) if isinstance(playback, dict) else None
+        self._media_msgid = 1422 if self._playback is not None else 1412
+        self._playback_codec = str(
+            (self._playback or {}).get("codec") or "h264")
+        try:
+            self._playback_total = int(
+                (self._playback or {}).get("size") or 0)
+        except (TypeError, ValueError):
+            self._playback_total = 0
+        self._playback_bytes = 0
+        self._playback_mark = 0.0
+        self._playback_done = False
+        self._playback_started = False
+        self._paused = False
+        self._control_error = None
+        self._speed_request = None
+        self._speed_lock = threading.Lock()
 
     def switch(self, stream, channel):
         with self._pending_lock:
@@ -3297,11 +3365,78 @@ class NetipVideoThread(QThread):
 
     def stop(self):
         self._stop = True
+        self._paused = False
+        camera = self._camera
+        if camera is not None:
+            try:
+                camera.close()
+            except Exception:
+                pass
+
+    def set_paused(self, paused):
+        self._paused = bool(paused)
+
+    def set_speed(self, rate):
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError):
+            return
+        if rate <= 0:
+            return
+        with self._speed_lock:
+            self._speed_request = rate
+
+    def _take_speed_request(self):
+        with self._speed_lock:
+            rate = self._speed_request
+            self._speed_request = None
+        return rate
+
+    @staticmethod
+    def _speed_action(rate):
+        # The device's speed table is an interval table: lower values are
+        # faster.  Prefer a slightly faster server rate so the local player
+        # never starves; the bounded queue supplies natural backpressure.
+        if rate > 1.0:
+            if rate <= 2.0:
+                level = 2
+            elif rate <= 4.0:
+                level = 3
+            else:
+                level = 4
+            return "Fast", level
+        if rate < 1.0:
+            if rate >= 0.5:
+                level = 1
+            else:
+                level = 2
+            return "Slow", level
+        return "Fast", 5
+
+    def _apply_speed_request(self, camera):
+        rate = self._take_speed_request()
+        if rate is None or self._playback is None:
+            return
+        action, level = self._speed_action(rate)
+        payload = self._playback_payload(action)
+        playback = payload.get("OPPlayBack")
+        if isinstance(playback, dict):
+            playback["Value"] = level
+            parameter = playback.get("Parameter")
+            if isinstance(parameter, dict):
+                parameter["Value"] = level
+        try:
+            self._release_camera_busy(camera)
+            camera.send(1420, payload, wait_response=False)
+            self._release_camera_busy(camera)
+        except Exception:
+            pass
 
     def _open_camera(self):
         address = self._cloud_id or self._address
         camera = DVRIPCam(address, user=self._username,
                           password=self._password, port=self._port)
+        self._camera = camera
         if self._no_md5:
             camera.hash_pass = self._password
         if self._cloud_id:
@@ -3342,6 +3477,143 @@ class NetipVideoThread(QThread):
         except (AttributeError, OSError):
             pass
 
+    def _playback_payload(self, action):
+        playback = self._playback or {}
+        filename = str(playback.get("filename") or "")
+        mode = str(playback.get("mode") or "").strip()
+        if mode.lower() not in ("byname", "bytime"):
+            mode = "ByName" if filename else "ByTime"
+        stream_type = (
+            1 if str(playback.get("stream") or "Main").lower() == "sub"
+            else 0)
+        return build_playback_payload(
+            action, self._channel, stream_type, mode, filename,
+            str(playback.get("begin") or ""),
+            str(playback.get("end") or ""))
+
+    def _claim_and_start_playback(self, camera):
+        reply = camera.send(1424, self._playback_payload("Claim"))
+        self._release_camera_busy(camera)
+        ret = reply.get("Ret") if isinstance(reply, dict) else reply
+        if isinstance(ret, int) and ret not in camera.OK_CODES:
+            raise RuntimeError("OPPlayBack claim failed: Ret=%s (%s)" % (
+                ret, RESULT_CODES.get(ret, "unknown")))
+        camera.send(
+            1420, self._playback_payload("Start"), wait_response=False)
+        # dvrip's send() keeps its busy lock when no response is awaited.
+        self._release_camera_busy(camera)
+        try:
+            camera.socket.settimeout(0.25)
+        except (AttributeError, OSError):
+            pass
+
+    @staticmethod
+    def _release_camera_busy(camera):
+        try:
+            camera.busy.release()
+        except (AttributeError, RuntimeError):
+            pass
+
+    def _stop_playback(self, camera):
+        try:
+            self._release_camera_busy(camera)
+            camera.send(
+                1420, self._playback_payload("Stop"), wait_response=False)
+            self._release_camera_busy(camera)
+        except Exception:
+            pass
+
+    def _handle_playback_control(self, payload):
+        try:
+            data = bytes(payload).split(b"\x00", 1)[0].strip(b"\r\n ")
+            reply = json.loads(data.decode("utf-8", "replace"))
+        except Exception:
+            return
+        if not isinstance(reply, dict):
+            return
+        ret = reply.get("Ret")
+        if isinstance(ret, int) and ret not in (100, 515):
+            # Speed changes arrive as controls while media is flowing.  A
+            # rejected speed change must not abort an otherwise good stream.
+            if self._playback_started:
+                return
+            text = RESULT_CODES.get(ret) or "request rejected"
+            self._control_error = "Playback failed: %s (Ret=%s)" % (text, ret)
+        if str(reply.get("Action") or "").lower() == "eof":
+            self._playback_done = True
+
+    def _emit_playback_progress(self):
+        buffered = 0
+        getter = getattr(self._sink, "playback_buffered", None)
+        if getter is not None:
+            try:
+                buffered = int(getter() or 0)
+            except Exception:
+                buffered = 0
+        played = max(0, self._playback_bytes - buffered)
+        self.playback_progress.emit(played, self._playback_total)
+
+    def _playback_loop(self, camera):
+        self._playback_mark = time.monotonic()
+        while not self._stop:
+            while self._paused and not self._stop:
+                self.msleep(50)
+            if self._stop:
+                break
+            if self._playback_started:
+                self._apply_speed_request(camera)
+            try:
+                if self._resync:
+                    packet = self._resync_packet(camera)
+                    if packet is not None:
+                        self._resync = False
+                else:
+                    packet = self._read_packet(camera)
+            except Exception as error:
+                if self._stop:
+                    break
+                self._read_errors += 1
+                if self._read_errors == 1:
+                    self.status.emit("Playback read error: %s: %s" % (
+                        type(error).__name__, error))
+                continue
+            if self._stop:
+                break
+            if packet is None:
+                if self._control_error:
+                    self.failed.emit(self._control_error)
+                    break
+                if self._socket_closed:
+                    self.failed.emit("Connection lost — playback stopped")
+                    break
+                self._empty_reads += 1
+                if self._empty_reads > 40:
+                    self._playback_done = True
+                else:
+                    continue
+            else:
+                self._empty_reads = 0
+                if not packet:
+                    self._playback_done = True
+            if self._playback_done:
+                self._emit_playback_progress()
+                self.status.emit("End of record")
+                self.playback_finished.emit()
+                break
+            if not self._playback_started:
+                self._playback_started = True
+                self.playback_started.emit()
+            try:
+                self._sink.feed(packet, self._playback_codec, False)
+            except Exception:
+                pass
+            self._playback_bytes += len(packet)
+            now = time.monotonic()
+            if now - self._playback_mark >= 0.5:
+                self._playback_mark = now
+                self._emit_playback_progress()
+        return camera
+
     def run(self):
         if DVRIPCam is None:
             self.failed.emit("python-dvr (dvrip.py) is not available")
@@ -3350,6 +3622,21 @@ class NetipVideoThread(QThread):
         try:
             camera = self._open_camera()
             self._camera = camera
+            if self._stop:
+                return
+            if self._playback is not None:
+                self._claim_and_start_playback(camera)
+                self._last_seq = None
+                self._resync = False
+                self._alarm_gap = False
+                self._need_keyframe = True
+                self._recv_buf.clear()
+                label = (self._playback.get("label")
+                         or self._playback.get("filename")
+                         or "record")
+                self.status.emit("Playing %s" % label)
+                camera = self._playback_loop(camera)
+                return
             self._claim_and_start(camera, self._stream, self._channel)
             self._last_seq = None
             self._resync = False
@@ -3368,6 +3655,8 @@ class NetipVideoThread(QThread):
         finally:
             self._camera = None
             if camera is not None:
+                if self._playback is not None:
+                    self._stop_playback(camera)
                 try:
                     camera.stop_monitor()
                 except Exception:
@@ -3444,13 +3733,15 @@ class NetipVideoThread(QThread):
             except struct.error:
                 self._resync = True
                 return None
+            playback = self._playback is not None
             if head == 0xFF and version == 1:
-                if msgid == 1412 and payload_len <= (4 << 20):
+                if msgid == self._media_msgid and payload_len <= (4 << 20):
                     payload = self._recv_exact(camera, payload_len, 1.5)
                     if payload is None:
                         self._resync = True
                         return None
-                    if (self._last_seq is not None
+                    if not playback and (
+                            self._last_seq is not None
                             and not self._alarm_gap
                             and seq != ((self._last_seq + 1) & 0xFFFFFFFF)
                             and not self._is_frame_start(payload)):
@@ -3467,6 +3758,13 @@ class NetipVideoThread(QThread):
                         return None
                     self._handle_alarm_payload(payload)
                     continue
+                if playback and msgid in (1421, 1425) and payload_len <= (4 << 20):
+                    payload = self._recv_exact(camera, payload_len, 1.5)
+                    if payload is None:
+                        self._resync = True
+                        return None
+                    self._handle_playback_control(payload)
+                    continue
             try:
                 _ch, _cv, _cs, _cq, c_msgid, c_len = struct.unpack(
                     "BB2xII2xHI", header)
@@ -3480,7 +3778,9 @@ class NetipVideoThread(QThread):
                     return None
                 if c_msgid == 1504:
                     self._handle_alarm_payload(payload)
-                else:
+                elif playback and c_msgid in (1421, 1425):
+                    self._handle_playback_control(payload)
+                elif not playback:
                     self._alarm_gap = True
                 continue
             self._resync = True
@@ -3505,13 +3805,15 @@ class NetipVideoThread(QThread):
                 except struct.error:
                     del self._recv_buf[:index + 1]
                     continue
-                if (head == 0xFF and version == 1 and msgid == 1412
+                if (head == 0xFF and version == 1
+                        and msgid == self._media_msgid
                         and payload_len <= (4 << 20)):
                     del self._recv_buf[:index + 20]
                     payload = self._recv_exact(camera, payload_len, 1.5)
                     if payload is None:
                         return None
-                    if (self._last_seq is None or self._alarm_gap
+                    if (self._playback is not None
+                            or self._last_seq is None or self._alarm_gap
                             or seq == ((self._last_seq + 1) & 0xFFFFFFFF)
                             or self._is_frame_start(payload)):
                         self._alarm_gap = False
@@ -3527,6 +3829,16 @@ class NetipVideoThread(QThread):
                         return None
                     self._handle_alarm_payload(payload)
                     continue
+                if (head == 0xFF and version == 1
+                        and self._playback is not None
+                        and msgid in (1421, 1425)
+                        and payload_len <= (4 << 20)):
+                    del self._recv_buf[:index + 20]
+                    payload = self._recv_exact(camera, payload_len, 1.5)
+                    if payload is None:
+                        return None
+                    self._handle_playback_control(payload)
+                    continue
                 try:
                     _ch, _cv, _cs, _cq, c_msgid, c_len = struct.unpack(
                         "BB2xII2xHI", candidate)
@@ -3540,7 +3852,9 @@ class NetipVideoThread(QThread):
                         return None
                     if c_msgid == 1504:
                         self._handle_alarm_payload(payload)
-                    else:
+                    elif self._playback is not None and c_msgid in (1421, 1425):
+                        self._handle_playback_control(payload)
+                    elif self._playback is None:
                         self._alarm_gap = True
                     continue
                 del self._recv_buf[:index + 1]
@@ -3698,6 +4012,136 @@ class NetipVideoThread(QThread):
         return camera
 
 
+class NetipPlaybackSearchThread(QThread):
+    """Query recorded H.264/H.265 files from the connected device."""
+
+    records = Signal(list)
+    failed = Signal(str)
+
+    QUERY_LIMIT = 80
+
+    def __init__(self, device, username, password, channel, begin, end,
+                 stream=0, event="*", parent=None):
+        super().__init__(parent)
+        self._device = dict(device) if isinstance(device, dict) else {}
+        self._username = username
+        self._password = password
+        self._channel = int(channel)
+        self._begin = str(begin)
+        self._end = str(end)
+        self._stream = int(stream)
+        self._event = str(event or "*")
+        self._camera = None
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+        camera = self._camera
+        if camera is not None:
+            try:
+                camera.close()
+            except Exception:
+                pass
+
+    def _open_camera(self):
+        device = self._device
+        address = device.get("cloud_id") or device.get("ip") or ""
+        camera = DVRIPCam(
+            address, user=self._username, password=self._password,
+            port=int(device.get("tcp_port") or 34567))
+        self._camera = camera
+        if device.get("no_md5"):
+            camera.hash_pass = self._password
+        if device.get("cloud_id"):
+            load_cloud_patch()
+            if device.get("rps", True):
+                os.environ["RPS"] = "1"
+            else:
+                os.environ.pop("RPS", None)
+            camera._cloud_device = True
+        elif not tcp_reachable(device.get("ip") or "", camera.port):
+            raise RuntimeError("Cannot connect to %s:%s (unreachable)" % (
+                device.get("ip") or "", camera.port))
+        camera.connect(timeout=8.0)
+        if not camera.login():
+            raise RuntimeError(login_failure_text(camera))
+        camera.timeout = 8
+        return camera
+
+    def _query(self, camera):
+        start = self._begin
+        seen = set()
+        result = []
+        for _ in range(self.QUERY_LIMIT):
+            if self._cancelled:
+                break
+            reply = camera.send(1440, {
+                "Name": "OPFileQuery",
+                "OPFileQuery": {
+                    "BeginTime": start,
+                    "Channel": self._channel,
+                    "DriverTypeMask": "0x0000FFFF",
+                    "EndTime": self._end,
+                    "Event": self._event,
+                    "StreamType": "0x%08X" % (1 if self._stream else 0),
+                    "Type": "h264",
+                },
+            })
+            if not isinstance(reply, dict) or reply.get("Ret") != 100:
+                break
+            entries = reply.get("OPFileQuery") or []
+            if not isinstance(entries, list) or not entries:
+                break
+            added = 0
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("FileName") or "").strip()
+                if not name:
+                    continue
+                key = (name, str(entry.get("BeginTime") or ""),
+                       str(entry.get("EndTime") or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append(entry)
+                added += 1
+            if len(entries) < 64 or not added:
+                break
+            last = entries[-1]
+            next_start = str(
+                last.get("EndTime") or last.get("BeginTime") or "").strip()
+            if not next_start or next_start == start:
+                break
+            start = next_start
+        result.sort(key=lambda item: str(item.get("BeginTime") or ""))
+        return result
+
+    def run(self):
+        if DVRIPCam is None:
+            self.failed.emit("python-dvr (dvrip.py) is not available")
+            return
+        camera = None
+        try:
+            camera = self._open_camera()
+            self._camera = camera
+            if self._cancelled:
+                return
+            records = self._query(camera)
+            if not self._cancelled:
+                self.records.emit(records)
+        except Exception as error:
+            if not self._cancelled:
+                self.failed.emit("%s: %s" % (type(error).__name__, error))
+        finally:
+            self._camera = None
+            if camera is not None:
+                try:
+                    camera.close()
+                except Exception:
+                    pass
+
+
 def version_key(value):
     parts = [int(part) for part in re.findall(r"\d+", str(value or ""))[:4]]
     while len(parts) < 4:
@@ -3732,6 +4176,76 @@ def remote_is_newer(remote, local):
     return format_date(remote) > format_date(local)
 
 
+_HTTPS_SSL_CONTEXT = None
+
+
+def _macos_keychain_pem():
+    """Export macOS system root/enterprise certificates as PEM text."""
+    if sys.platform != "darwin":
+        return b""
+    chunks = []
+    for keychain in (
+            "/System/Library/Keychains/SystemRootCertificates.keychain",
+            "/Library/Keychains/System.keychain"):
+        if not os.path.isfile(keychain):
+            continue
+        try:
+            result = subprocess.run(
+                ["/usr/bin/security", "find-certificate", "-a", "-p",
+                 keychain],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0 and result.stdout:
+            chunks.append(result.stdout)
+    return b"\n".join(chunks)
+
+
+def https_ssl_context():
+    """Return an SSL context backed by the platform's certificate store.
+
+    Frozen macOS apps often cannot locate the OpenSSL CA bundle that Python
+    used at build time.  Python's default context already handles Windows and
+    Linux; macOS roots are loaded from the system keychain without adding a
+    Python dependency.
+    """
+    global _HTTPS_SSL_CONTEXT
+    if _HTTPS_SSL_CONTEXT is not None:
+        return _HTTPS_SSL_CONTEXT
+    context = ssl.create_default_context()
+    defaults = ssl.get_default_verify_paths()
+    candidates = (
+        defaults.cafile,
+        defaults.openssl_cafile,
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/usr/local/etc/openssl/cert.pem",
+        "/opt/homebrew/etc/openssl@3/cert.pem",
+        "/opt/homebrew/etc/openssl/cert.pem",
+    )
+    seen = set()
+    for path in candidates:
+        if not path or path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        try:
+            context.load_verify_locations(cafile=path)
+        except Exception:
+            continue
+    if sys.platform == "darwin":
+        pem = _macos_keychain_pem().decode("ascii", "ignore")
+        for match in re.findall(
+                r"-----BEGIN CERTIFICATE-----.*?"
+                r"-----END CERTIFICATE-----", pem, re.S):
+            try:
+                context.load_verify_locations(cadata=match)
+            except Exception:
+                continue
+    _HTTPS_SSL_CONTEXT = context
+    return context
+
+
 class ReleaseCheckThread(QThread):
     """Fetch the latest GitHub release, or the latest commit as a fallback."""
 
@@ -3746,7 +4260,8 @@ class ReleaseCheckThread(QThread):
 
     def _get(self, path):
         request = urllib.request.Request(self.API + path, headers=self.HEADERS)
-        with urllib.request.urlopen(request, timeout=5) as response:
+        with urllib.request.urlopen(
+                request, timeout=5, context=https_ssl_context()) as response:
             return json.loads(response.read().decode("utf-8"))
 
     def _latest_commit(self):
@@ -7263,7 +7778,10 @@ class DigitalChannelsDialog(QDialog):
                 self._combo_text(row, self.COL_DELAY), self.DELAY_DEFAULT)
             entry.setdefault("ConnType", "SINGLE")
             entry.setdefault("EnCheckTime", True)
-            entry.setdefault("SingleConnId", "0x00000001")
+            # The device rejects/leaves a channel disconnected when this is
+            # 0x00000000.  Fetched disabled entries can contain zero, so a
+            # setdefault() would preserve the broken value on every re-apply.
+            entry["SingleConnId"] = "0x00000001"
             entry.setdefault("TourIntv", 10)
             ip = self._cell_text(row, self.COL_IP)
             decoder = dict(self._decoder(base) or {})
@@ -7642,10 +8160,38 @@ class LiveStreamDevice(QIODevice):
                 return b""
             data = bytes(self._buffer[:maxlen])
             del self._buffer[:maxlen]
+            self._condition.notify_all()
             return data
 
     def writeData(self, data):
         return 0
+
+
+class PlaybackStreamDevice(LiveStreamDevice):
+    """Playback device that keeps every byte instead of dropping stale data.
+
+    Recorded streams can arrive much faster than real time.  The live device
+    sacrifices old bytes to stay current, but playback must keep every byte or
+    the decoder sees a gap.  The NETIP worker waits for buffer space before
+    feeding, so this queue never needs to drop data.
+    """
+
+    def feed(self, data):
+        with self._condition:
+            if self._ended:
+                return
+            self._buffer.extend(data)
+            self._condition.notify_all()
+
+    def buffered_size(self):
+        with self._condition:
+            return len(self._buffer)
+
+    def finish(self):
+        """Mark the end of the recording without discarding buffered data."""
+        with self._condition:
+            self._ended = True
+            self._condition.notify_all()
 
 
 class G711AudioPlayer(QObject):
@@ -8125,6 +8671,9 @@ class VideoPanel(QWidget):
     jpeg_in = Signal(object)
     audio_in = Signal(object)
     event_status = Signal(str, str)
+    playback_started = Signal()
+    playback_finished = Signal()
+    playback_progress = Signal(int, int)
     ALARM_STYLES = {
         "human": ("HUMAN", "#C62828"),
         "face": ("FACE", "#AD1457"),
@@ -8163,6 +8712,7 @@ class VideoPanel(QWidget):
         self._username = "admin"
         self._password = ""
         self._decoded = 0
+        self._frames_seen = 0
         self._switch_target = None
         self._switch_mark = 0
         self._switch_deadline = 0.0
@@ -8173,6 +8723,12 @@ class VideoPanel(QWidget):
         self._qt_codec = None
         self._fallback_started = False
         self._active = False
+        self._playback_mode = False
+        self._playback_data = None
+        self._playback_speed = 1.0
+        self._playback_paused = False
+        self._playback_pending = 0
+        self._playback_space = threading.Condition()
         self._media_generation = 0
         self._retired_devices = []
         self._preroll_active = False
@@ -8343,6 +8899,8 @@ class VideoPanel(QWidget):
     def feed(self, data, codec, keyframe=False):
         if codec:
             self.codec = codec
+        if self._playback_mode:
+            self._wait_playback_space(len(data))
         self._decoded += 1
         self.frame_in.emit(bytes(data), codec, bool(keyframe))
 
@@ -8356,6 +8914,13 @@ class VideoPanel(QWidget):
     # -- queued handlers (GUI thread) --------------------------------------
 
     def _handle_frame_in(self, data, codec, keyframe=False):
+        try:
+            self._handle_frame_data(data, codec, keyframe)
+        finally:
+            if self._playback_mode:
+                self._release_playback_space(len(data))
+
+    def _handle_frame_data(self, data, codec, keyframe=False):
         if not self._active:
             return
         self._recorder.feed(data, keyframe)
@@ -8460,17 +9025,23 @@ class VideoPanel(QWidget):
             self._retired_devices.append(old_device)
             self._stream_device = None
         self._player.setSource(QUrl())
-        device = LiveStreamDevice(self)
+        device = (PlaybackStreamDevice(self) if self._playback_mode
+                  else LiveStreamDevice(self))
         device.open(QIODevice.OpenModeFlag.ReadOnly)
         self._stream_device = device
         suffix = {"h264": "h264", "h265": "h265", "mpeg4": "m4v",
                   "jpeg": "mjpeg"}.get(self._qt_codec or "", "bin")
         self._player.setSourceDevice(device, QUrl("stream." + suffix))
         self._player.play()
+        if self._playback_mode:
+            self._player.setPlaybackRate(self._playback_speed)
+            if self._playback_paused:
+                self._player.pause()
         self._apply_video_surface()
 
     def _on_video_frame(self, frame):
         if frame.isValid():
+            self._frames_seen += 1
             self._frame_size = (frame.width(), frame.height())
             if self.focus_button.isChecked() and self._active:
                 now = time.monotonic()
@@ -8484,25 +9055,35 @@ class VideoPanel(QWidget):
         if not self._active:
             return
         message = text or str(error)
-        if self._decoded == 0 and not self._fallback_started:
+        no_video = (self._frames_seen == 0 if self._playback_mode
+                    else self._decoded == 0)
+        if no_video and not self._fallback_started:
             self._start_fallback("Qt video failed (%s)" % message)
         else:
             self._set_status("Video error: %s" % message)
 
     def _watchdog_fired(self):
-        if self._decoded > 0 or self._thread is None or self._backend != "qt":
+        if self._thread is None or self._backend != "qt":
+            return
+        no_video = (self._frames_seen == 0 if self._playback_mode
+                    else self._decoded == 0)
+        if not no_video:
             return
         self._start_fallback("No Qt video after 6s")
 
     def _start_fallback(self, reason):
         if not self._active or self._backend != "qt" or self._fallback_started:
             return
+        playback = self._playback_data if self._playback_mode else None
         self._fallback_started = True
         self._backend = "av" if self._av_decoder is not None else "ffmpeg"
         self._set_status("%s — using %s decoder" % (reason, self._backend))
         if self._device is not None:
+            speed = self._playback_speed
             self.stop()
-            self._start_thread()
+            started = self._start_thread(playback=playback)
+            if started and abs(speed - 1.0) >= 0.001:
+                self.set_playback_speed(speed)
 
     def _show_image(self, image):
         self._image = image
@@ -8625,6 +9206,8 @@ class VideoPanel(QWidget):
 
     def start(self, device, username, password, stream="Main", channel=0):
         self.stop()
+        self._playback_mode = False
+        self._playback_data = None
         self._device = device
         self._username = username
         self._password = password
@@ -8633,6 +9216,82 @@ class VideoPanel(QWidget):
         self._fallback_started = False
         self._backend = self._choose_backend()
         return self._start_thread()
+
+    def start_playback(self, device, username, password, playback,
+                       stream="Main", channel=0):
+        self.stop()
+        self._playback_mode = True
+        self._playback_data = (
+            dict(playback) if isinstance(playback, dict) else None)
+        self._device = device
+        self._username = username
+        self._password = password
+        self._stream = stream
+        self._channel = int(channel)
+        self._fallback_started = False
+        self._backend = self._choose_backend()
+        self._playback_speed = 1.0
+        self._playback_paused = False
+        return self._start_thread(playback=playback)
+
+    def set_playback_speed(self, rate):
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError):
+            return
+        if rate <= 0:
+            return
+        self._playback_speed = rate
+        if self._player is not None and self._playback_mode:
+            self._player.setPlaybackRate(rate)
+        thread = self._thread
+        if thread is not None and hasattr(thread, "set_speed"):
+            thread.set_speed(rate)
+
+    def pause_playback(self, paused):
+        if not self._playback_mode:
+            return
+        self._playback_paused = bool(paused)
+        thread = self._thread
+        if thread is not None:
+            thread.set_paused(bool(paused))
+        if self._player is not None:
+            if paused:
+                self._player.pause()
+            else:
+                self._player.play()
+
+    def _wait_playback_space(self, size):
+        """Reserve room before queueing another recorded chunk."""
+        with self._playback_space:
+            while self._playback_mode and self._active:
+                device = self._stream_device
+                if isinstance(device, PlaybackStreamDevice):
+                    buffered = device.buffered_size()
+                    if (buffered + self._playback_pending + size
+                            <= device.MAX_BUFFER):
+                        self._playback_pending += size
+                        return
+                elif device is None:
+                    pass
+                else:
+                    self._playback_pending += size
+                    return
+                self._playback_space.wait(0.05)
+
+    def _release_playback_space(self, size):
+        with self._playback_space:
+            if self._playback_pending > 0:
+                self._playback_pending = max(
+                    0, self._playback_pending - int(size))
+            self._playback_space.notify_all()
+
+    def playback_buffered(self):
+        device = self._stream_device
+        buffered = (device.buffered_size()
+                    if isinstance(device, PlaybackStreamDevice) else 0)
+        with self._playback_space:
+            return buffered + self._playback_pending
 
     def set_available_channels(self, count):
         try:
@@ -8734,14 +9393,21 @@ class VideoPanel(QWidget):
             self.split_wall.stop(wait=wait)
         self._split_active = False
 
-    def _start_thread(self):
+    def _start_thread(self, playback=None):
         if not self.available():
             self._set_status("No video decoder available.")
             return False
+        self._playback_mode = playback is not None
+        if playback is not None:
+            self._playback_data = dict(playback)
+        with self._playback_space:
+            self._playback_pending = 0
+            self._playback_space.notify_all()
         self._source_dirty = True
         self._qt_codec = None
         self.codec = None
         self._decoded = 0
+        self._frames_seen = 0
         self._preroll_active = False
         self._preroll_frames = []
         self._preroll_keyframe = b""
@@ -8764,21 +9430,46 @@ class VideoPanel(QWidget):
             port=int(self._device.get("tcp_port") or 34567),
             stream=self._stream, channel=self._channel, parent=self,
             audio_sink=self,
-            no_md5=bool(self._device.get("no_md5")))
+            no_md5=bool(self._device.get("no_md5")),
+            playback=playback)
         thread.status.connect(self._set_status)
         thread.stats.connect(self._on_stats)
         thread.failed.connect(self._on_failed)
         thread.keyframe.connect(self._on_keyframe)
         thread.alarm.connect(self._on_alarm_event)
+        thread.playback_started.connect(self._forward_playback_started)
+        thread.playback_finished.connect(self._on_playback_finished)
+        thread.playback_progress.connect(self._forward_playback_progress)
         thread.finished.connect(self._on_finished)
         self._thread = thread
         self._active = True
-        self._watchdog.start(6000)
+        self._watchdog.start(8000 if playback is not None else 6000)
         thread.start()
-        self._start_alarm_listener()
-        self.focus_button.setEnabled(True)
-        self._set_split_enabled(True)
+        if playback is not None:
+            self.focus_button.setEnabled(False)
+            self._set_split_enabled(False)
+        else:
+            self._start_alarm_listener()
+            self.focus_button.setEnabled(True)
+            self._set_split_enabled(True)
         return True
+
+    def _forward_playback_started(self):
+        if self.sender() is self._thread:
+            self.playback_started.emit()
+
+    def _forward_playback_progress(self, received, total):
+        if self.sender() is self._thread:
+            self.playback_progress.emit(received, total)
+
+    def _on_playback_finished(self):
+        if not self._playback_mode or self.sender() is not self._thread:
+            return
+        device = self._stream_device
+        if isinstance(device, PlaybackStreamDevice):
+            device.finish()
+        self._set_status("End of record")
+        self.playback_finished.emit()
 
     def _start_alarm_listener(self):
         self._stop_alarm_listener()
@@ -8943,6 +9634,9 @@ class VideoPanel(QWidget):
 
     def _stop_main_stream(self, wait=False):
         self._active = False
+        with self._playback_space:
+            self._playback_pending = 0
+            self._playback_space.notify_all()
         self._stop_alarm_listener(wait=wait)
         self._clear_alarm_event()
         self._reset_focus()
@@ -8973,6 +9667,8 @@ class VideoPanel(QWidget):
         else:
             generation = self._media_generation
             QTimer.singleShot(0, lambda: self._stop_media(generation))
+        self._playback_mode = False
+        self._playback_data = None
 
     def _stop_media(self, generation):
         if generation != self._media_generation:
@@ -9297,6 +9993,2042 @@ class VideoWall(QWidget):
             self._grid.setRowStretch(row, 0)
         self._device = None
         self._active = False
+
+
+class SeekSlider(QSlider):
+    """Slider that jumps to the clicked position and supports dragging."""
+
+    def _value_at(self, position):
+        span = self.width()
+        if span <= 0:
+            return self.value()
+        return self.style().sliderValueFromPosition(
+            self.minimum(), self.maximum(), int(position), span)
+
+    def mousePressEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self.maximum() > self.minimum()
+                and self.isEnabled()):
+            self.setSliderDown(True)
+            value = self._value_at(event.position().x())
+            self.setValue(value)
+            self.sliderMoved.emit(value)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.isSliderDown():
+            value = self._value_at(event.position().x())
+            self.setValue(value)
+            self.sliderMoved.emit(value)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.isSliderDown():
+            self.setSliderDown(False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class NetipPlaybackDownloadThread(QThread):
+    """Download record fragments over NETIP into raw files or MP4."""
+
+    progress = Signal(int, int)
+    status = Signal(str)
+    failed = Signal(str)
+    message = Signal(str)
+    file_done = Signal(str, int)
+
+    def __init__(self, device, username, password, channel, stream, jobs,
+                 parent=None):
+        super().__init__(parent)
+        self._device = dict(device) if isinstance(device, dict) else {}
+        self._username = username
+        self._password = password
+        self._channel = int(channel)
+        self._stream = stream
+        self._jobs = [dict(job) for job in (jobs or [])]
+        self._camera = None
+        self._stop = False
+        self._buffer = bytearray()
+        self._done_bytes = 0
+        self._total_bytes = 0
+        self._failures = 0
+        for job in self._jobs:
+            try:
+                self._total_bytes += max(0, int(job.get("size") or 0))
+            except (TypeError, ValueError):
+                pass
+
+    def cancel(self):
+        self._stop = True
+        camera = self._camera
+        if camera is not None:
+            try:
+                camera.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _release_busy(camera):
+        try:
+            camera.busy.release()
+        except (AttributeError, RuntimeError):
+            pass
+
+    def _open_camera(self):
+        device = self._device
+        address = device.get("cloud_id") or device.get("ip") or ""
+        camera = DVRIPCam(
+            address, user=self._username, password=self._password,
+            port=int(device.get("tcp_port") or 34567))
+        self._camera = camera
+        if device.get("no_md5"):
+            camera.hash_pass = self._password
+        if device.get("cloud_id"):
+            load_cloud_patch()
+            if device.get("rps", True):
+                os.environ["RPS"] = "1"
+            else:
+                os.environ.pop("RPS", None)
+            camera._cloud_device = True
+        elif not tcp_reachable(device.get("ip") or "", camera.port):
+            raise RuntimeError("Cannot connect to %s:%s (unreachable)" % (
+                device.get("ip") or "", camera.port))
+        camera.connect(timeout=8.0)
+        if not camera.login():
+            raise RuntimeError(login_failure_text(camera))
+        camera.timeout = 8
+        return camera
+
+    def _recv_exact(self, camera, size, timeout):
+        data = bytearray()
+        idle = time.monotonic()
+        while len(data) < size:
+            if self._stop:
+                return None
+            if self._buffer:
+                count = min(size - len(data), len(self._buffer))
+                data.extend(self._buffer[:count])
+                del self._buffer[:count]
+                idle = time.monotonic()
+                continue
+            socket_obj = getattr(camera, "socket", None)
+            if socket_obj is None:
+                return None
+            try:
+                socket_obj.settimeout(0.25)
+                chunk = socket_obj.recv(65536)
+            except socket.timeout:
+                if time.monotonic() - idle > timeout:
+                    return None
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            self._buffer.extend(chunk)
+            idle = time.monotonic()
+        return bytes(data)
+
+    def _claim(self, camera, segment, stream_type):
+        body = build_playback_payload(
+            "Claim", self._channel, stream_type, "ByName",
+            str(segment.get("FileName") or ""),
+            str(segment.get("BeginTime") or ""),
+            str(segment.get("EndTime") or ""))
+        try:
+            camera.socket.settimeout(camera.timeout or 8)
+        except (AttributeError, OSError):
+            pass
+        reply = camera.send(1424, body)
+        self._release_busy(camera)
+        ret = reply.get("Ret") if isinstance(reply, dict) else reply
+        if isinstance(ret, int) and ret not in camera.OK_CODES:
+            raise RuntimeError("Claim failed: Ret=%s (%s)" % (
+                ret, RESULT_CODES.get(ret, "unknown")))
+
+    def _stop_download(self, camera, segment, stream_type):
+        try:
+            body = build_playback_payload(
+                "DownloadStop", self._channel, stream_type, "ByName",
+                str(segment.get("FileName") or ""),
+                str(segment.get("BeginTime") or ""),
+                str(segment.get("EndTime") or ""))
+            self._release_busy(camera)
+            try:
+                camera.socket.settimeout(0.5)
+            except (AttributeError, OSError):
+                pass
+            camera.send(1420, body, wait_response=True)
+            self._release_busy(camera)
+            try:
+                camera.socket.settimeout(camera.timeout or 8)
+            except (AttributeError, OSError):
+                pass
+        except Exception:
+            pass
+
+    def _download_segment(self, camera, segment, handle, stream_type):
+        body = build_playback_payload(
+            "DownloadStart", self._channel, stream_type, "ByName",
+            str(segment.get("FileName") or ""),
+            str(segment.get("BeginTime") or ""),
+            str(segment.get("EndTime") or ""))
+        self._release_busy(camera)
+        camera.send(1420, body, wait_response=False)
+        self._release_busy(camera)
+        written = 0
+        try:
+            while not self._stop:
+                header = self._recv_exact(camera, 20, 3.0)
+                if header is None:
+                    if self._stop:
+                        return written
+                    raise RuntimeError("Download timed out")
+                try:
+                    head, _version, _session, _seq, msgid, length = (
+                        struct.unpack("BB2xII2xHI", header))
+                except struct.error:
+                    raise RuntimeError("Invalid download header")
+                if head != 0xFF:
+                    raise RuntimeError("Invalid download stream")
+                if length <= 0:
+                    break
+                if length > (32 << 20):
+                    raise RuntimeError("Download payload is too large")
+                payload = self._recv_exact(camera, length, 4.0)
+                if payload is None:
+                    if self._stop:
+                        return written
+                    raise RuntimeError("Download payload was truncated")
+                if msgid in (1421, 1425):
+                    continue
+                try:
+                    payload = camera._crypto_decrypt_payload(
+                        payload, msgid)
+                except Exception:
+                    pass
+                if not payload:
+                    continue
+                handle.write(payload)
+                written += len(payload)
+                self.progress.emit(
+                    self._done_bytes + written, self._total_bytes)
+        finally:
+            self._stop_download(camera, segment, stream_type)
+        return written
+
+    def _convert_to_mp4(self, raw_path, final_path, codec):
+        if FFMPEG_BINARY is None:
+            return None
+        input_format = "hevc" if codec == "h265" else "h264"
+        command = [
+            FFMPEG_BINARY, "-y", "-hide_banner", "-loglevel", "error",
+            "-fflags", "+genpts", "-f", input_format, "-i", raw_path,
+            "-c", "copy",
+        ]
+        if codec == "h265":
+            command += ["-tag:v", "hvc1"]
+        command += ["-movflags", "+faststart", final_path]
+        try:
+            process = subprocess.Popen(
+                command, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE)
+        except OSError as error:
+            self.message.emit("ffmpeg: %s" % error)
+            return None
+        while process.poll() is None:
+            if self._stop:
+                try:
+                    process.terminate()
+                    process.wait(2)
+                except Exception:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                return None
+            time.sleep(0.2)
+        detail = b""
+        if process.stderr is not None:
+            try:
+                detail = process.stderr.read()
+            except OSError:
+                detail = b""
+        if (process.returncode != 0 or not os.path.isfile(final_path)
+                or os.path.getsize(final_path) <= 0):
+            lines = detail.decode(
+                "utf-8", "replace").strip().splitlines()
+            if lines:
+                self.message.emit(lines[-1])
+            try:
+                os.remove(final_path)
+            except OSError:
+                pass
+            return None
+        return final_path
+
+    def _run_job(self, camera, index, job):
+        total_jobs = len(self._jobs)
+        name = os.path.basename(str(job.get("path") or ""))
+        self.status.emit(
+            "Downloading %s (%d/%d)" % (name, index + 1, total_jobs))
+        container = str(job.get("container") or "raw")
+        codec = str(job.get("codec") or "h264")
+        final_path = str(job.get("path") or "")
+        if not final_path:
+            raise RuntimeError("Missing destination path")
+        temp_path = final_path + ".part"
+        os.makedirs(os.path.dirname(final_path) or ".", exist_ok=True)
+        segments = [dict(item) for item in (
+            job.get("segments") or []) if isinstance(item, dict)]
+        if not segments:
+            raise RuntimeError("No fragments to download")
+        stream_type = 1 if str(self._stream).lower() == "sub" else 0 if \
+            str(self._stream).lower() == "main" else int(self._stream or 0)
+        job_bytes = 0
+        try:
+            with open(temp_path, "wb") as handle:
+                for segment in segments:
+                    if self._stop:
+                        break
+                    self._claim(camera, segment, stream_type)
+                    chunk = self._download_segment(
+                        camera, segment, handle, stream_type)
+                    job_bytes += chunk
+                    self._done_bytes += chunk
+                    if self._stop:
+                        break
+        except Exception:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            raise
+
+        if self._stop:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            return
+        if job_bytes <= 0:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            raise RuntimeError("No data received")
+
+        if container == "mp4":
+            self.status.emit("Converting %s to MP4..." % name)
+            converted = self._convert_to_mp4(temp_path, final_path, codec)
+            if self._stop:
+                for path in (temp_path, final_path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                return
+            if converted:
+                os.remove(temp_path)
+                final_path = converted
+            else:
+                raw_ext = "h265" if codec == "h265" else "h264"
+                raw_path = os.path.splitext(final_path)[0] + "." + raw_ext
+                try:
+                    os.replace(temp_path, raw_path)
+                except OSError as error:
+                    raise RuntimeError("Cannot save raw stream: %s" % error)
+                self.message.emit(
+                    "MP4 conversion failed; saved raw stream to %s"
+                    % raw_path)
+                final_path = raw_path
+        else:
+            try:
+                os.replace(temp_path, final_path)
+            except OSError as error:
+                raise RuntimeError("Cannot save file: %s" % error)
+
+        try:
+            size = os.path.getsize(final_path)
+        except OSError:
+            size = 0
+        self.file_done.emit(final_path, size)
+        self.status.emit("Saved %s" % final_path)
+
+    def run(self):
+        if DVRIPCam is None:
+            self.failed.emit("python-dvr (dvrip.py) is not available")
+            return
+        camera = None
+        try:
+            self.status.emit("Connecting...")
+            camera = self._open_camera()
+            self._camera = camera
+            if self._stop:
+                return
+            for index, job in enumerate(self._jobs):
+                if self._stop:
+                    break
+                try:
+                    self._run_job(camera, index, job)
+                except Exception as error:
+                    if self._stop:
+                        break
+                    self._failures += 1
+                    self.message.emit("%s: %s" % (
+                        os.path.basename(str(job.get("path") or "file")),
+                        error))
+            if not self._stop:
+                self.status.emit(
+                    "Download complete" if self._failures == 0
+                    else "Download finished with errors")
+        except Exception as error:
+            if not self._stop:
+                self.failed.emit("%s: %s" % (
+                    type(error).__name__, error))
+        finally:
+            self._camera = None
+            if camera is not None:
+                try:
+                    camera.close()
+                except Exception:
+                    pass
+
+
+class PlaybackDownloadDialog(QDialog):
+    """Choose destination and container for recorded-fragment downloads."""
+
+    def __init__(self, device, channel, records, parent=None):
+        super().__init__(parent)
+        self._device = dict(device) if isinstance(device, dict) else {}
+        self._channel = max(0, int(channel))
+        self._records = [
+            dict(record) for record in (records or [])
+            if isinstance(record, dict)]
+        self._jobs = []
+        self.setWindowTitle(tr("Download recordings"))
+        self.resize(640, 500)
+        self.setMinimumSize(560, 420)
+
+        settings = QSettings("xmdm3", "xmdms")
+        start_dir = str(
+            settings.value("playback_dir", "", type=str)
+            or settings.value("video_dir", "", type=str) or "")
+        if not start_dir:
+            start_dir = os.path.expanduser("~")
+
+        self.dir_edit = QLineEdit(start_dir)
+        self.browse_button = QPushButton(tr("Browse..."))
+        self.browse_button.clicked.connect(self._choose_dir)
+        dir_row = QHBoxLayout()
+        dir_row.addWidget(self.dir_edit, 1)
+        dir_row.addWidget(self.browse_button)
+
+        self.raw_radio = QRadioButton()
+        self.mp4_radio = QRadioButton(tr("MP4"))
+        self.mp4_radio.setChecked(FFMPEG_BINARY is not None)
+        self.raw_radio.setChecked(FFMPEG_BINARY is None)
+        self.raw_radio.toggled.connect(self._rebuild)
+        self.mp4_radio.toggled.connect(self._rebuild)
+        if FFMPEG_BINARY is None:
+            self.mp4_radio.setEnabled(False)
+            self.mp4_radio.setToolTip(
+                tr("MP4 conversion requires ffmpeg."))
+        format_row = QHBoxLayout()
+        format_row.addWidget(self.raw_radio)
+        format_row.addWidget(self.mp4_radio)
+        format_row.addStretch(1)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setMinimumHeight(120)
+        self.summary_label = QLabel("")
+        self.summary_label.setWordWrap(True)
+
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.addRow(tr("Destination folder:"), dir_row)
+        form.addRow(tr("Format:"), format_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(
+            QDialogButtonBox.StandardButton.Ok).setText(tr("Download"))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(QLabel(tr("Files:")))
+        layout.addWidget(self.list_widget, 1)
+        layout.addWidget(self.summary_label)
+        layout.addWidget(buttons)
+
+        self.dir_edit.textChanged.connect(self._rebuild)
+        self._update_raw_label()
+        self._rebuild()
+
+    @staticmethod
+    def _parse_time(value):
+        try:
+            return datetime.strptime(
+                str(value or ""), "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _file_size(value):
+        if isinstance(value, int):
+            return max(0, value)
+        text = str(value or "").strip()
+        if not text:
+            return 0
+        try:
+            if text.lower().startswith("0x"):
+                return int(text, 16)
+            return int(text, 10)
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def _size_text(value):
+        value = max(0, int(value or 0))
+        if value >= 1073741824:
+            return "%.1f GB" % (value / 1073741824.0)
+        if value >= 1048576:
+            return "%.1f MB" % (value / 1048576.0)
+        if value >= 1024:
+            return "%.1f KB" % (value / 1024.0)
+        return "%d B" % value
+
+    @staticmethod
+    def _safe_name(value):
+        text = str(value or "device").strip()
+        text = re.sub(r"[^A-Za-z0-9._-]+", "-", text)
+        text = text.replace(".", "-").strip("-_")
+        return text or "device"
+
+    @staticmethod
+    def _segments(record):
+        segments = record.get("segments")
+        if isinstance(segments, list) and segments:
+            return [dict(item) for item in segments
+                    if isinstance(item, dict)]
+        return [dict(record)]
+
+    @classmethod
+    def _codec(cls, record):
+        codec = str(record.get("codec") or "").strip().lower()
+        if codec in ("h264", "h265"):
+            return codec
+        names = " ".join(
+            str(item.get("FileName") or "")
+            for item in cls._segments(record)).lower()
+        if ".h265" in names or ".265" in names or ".hevc" in names:
+            return "h265"
+        return "h264"
+
+    @classmethod
+    def _record_size(cls, record):
+        total = 0
+        for segment in cls._segments(record):
+            total += cls._file_size(segment.get("FileLength"))
+        if total == 0:
+            total = cls._file_size(record.get("FileLength"))
+        return total
+
+    def _container(self):
+        return "mp4" if self.mp4_radio.isChecked() else "raw"
+
+    def _extension(self, codec):
+        if self._container() == "mp4":
+            return ".mp4"
+        return ".h265" if codec == "h265" else ".h264"
+
+    def _base_name(self, record):
+        segments = self._segments(record)
+        begin = self._parse_time(record.get("BeginTime"))
+        end = self._parse_time(record.get("EndTime"))
+        if begin is not None:
+            date_text = begin.strftime("%Y-%m-%d")
+            time_text = begin.strftime("%H-%M-%S")
+        else:
+            date_text = datetime.now().strftime("%Y-%m-%d")
+            time_text = datetime.now().strftime("%H-%M-%S")
+        multi = len(segments) > 1 or str(
+            record.get("mode") or "").lower() == "bytime"
+        if multi and end is not None:
+            time_text += "_to_" + end.strftime("%H-%M-%S")
+        return "%s_ch%02d_%s_%s" % (
+            self._safe_name(
+                self._device.get("host_name")
+                or self._device.get("cloud_id")
+                or self._device.get("ip") or "device"),
+            self._channel + 1, date_text, time_text)
+
+    def _update_raw_label(self):
+        codecs = {self._codec(record) for record in self._records}
+        if codecs == {"h265"}:
+            self.raw_radio.setText(tr("Raw H.265"))
+        elif codecs == {"h264"}:
+            self.raw_radio.setText(tr("Raw H.264"))
+        else:
+            self.raw_radio.setText(tr("Raw stream"))
+
+    def _rebuild(self, *_args):
+        if not hasattr(self, "list_widget"):
+            return
+        self._update_raw_label()
+        directory = os.path.abspath(os.path.expanduser(
+            self.dir_edit.text().strip() or "."))
+        container = self._container()
+        self.list_widget.clear()
+        self._jobs = []
+        used = set()
+        total = 0
+        for record in self._records:
+            codec = self._codec(record)
+            extension = self._extension(codec)
+            base = self._base_name(record)
+            filename = base + extension
+            suffix = 1
+            while (filename in used
+                   or os.path.exists(os.path.join(directory, filename))):
+                suffix += 1
+                filename = "%s_%d%s" % (base, suffix, extension)
+            used.add(filename)
+            segments = self._segments(record)
+            size = self._record_size(record)
+            total += size
+            job = {
+                "path": os.path.join(directory, filename),
+                "segments": segments,
+                "begin": str(record.get("BeginTime") or ""),
+                "end": str(record.get("EndTime") or ""),
+                "codec": codec,
+                "size": size,
+                "container": container,
+                "raw_ext": "h265" if codec == "h265" else "h264",
+            }
+            self._jobs.append(job)
+            self.list_widget.addItem(filename)
+        self.summary_label.setText(
+            tr("%d file(s), %s") % (
+                len(self._jobs), self._size_text(total)))
+
+    def _choose_dir(self):
+        directory = QFileDialog.getExistingDirectory(
+            self, tr("Select destination folder"),
+            self.dir_edit.text().strip() or os.path.expanduser("~"))
+        if directory:
+            self.dir_edit.setText(directory)
+
+    def accept(self):
+        directory = os.path.abspath(os.path.expanduser(
+            self.dir_edit.text().strip()))
+        if not self.dir_edit.text().strip():
+            QMessageBox.warning(
+                self, tr("Download recordings"),
+                tr("Select a destination folder."))
+            return
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as error:
+            QMessageBox.warning(
+                self, tr("Download recordings"),
+                tr("Cannot create destination folder: ") + str(error))
+            return
+        self.dir_edit.setText(directory)
+        QSettings("xmdm3", "xmdms").setValue("playback_dir", directory)
+        self._rebuild()
+        super().accept()
+
+    def jobs(self):
+        return [dict(job) for job in self._jobs]
+
+
+class PlaybackWindow(QDialog):
+    """Recorded-video search and playback for the connected device."""
+
+    def __init__(self, device, username, password, channel_count=16,
+                 channel=1, stream=0, parent=None):
+        super().__init__(parent)
+        self._device = dict(device) if isinstance(device, dict) else {}
+        self._username = username
+        self._password = password
+        self._search_thread = None
+        self._records = []
+        self._search_mode = "event"
+        self._search_channel = 0
+        self._search_stream = "Main"
+        self._search_begin = ""
+        self._search_end = ""
+        self._searching = False
+        self._download_thread = None
+        self._download_progress = None
+        self._download_cancelled = False
+        self._current_record = None
+        self._started = False
+        self._paused = False
+        self._closing = False
+        self._seeking = False
+        self._seek_pending = False
+        self._clock_started = None
+        self._segment_offset = 0.0
+        self._position = 0.0
+        self._duration_secs = 0.0
+        self._speed = 1.0
+        self._file_begin = None
+        self._file_end = None
+        self._play_channel = 0
+        self._play_stream = "Main"
+        self._play_codec = "h264"
+        self._file_size_bytes = 0
+        self._file_label = ""
+
+        self.setWindowTitle(tr("Record playback"))
+        self.resize(1120, 700)
+        self.setMinimumSize(820, 520)
+        self.setSizeGripEnabled(True)
+
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(250)
+        self._clock_timer.timeout.connect(self._tick)
+
+        self.device_label = QLabel(
+            str(self._device.get("host_name")
+                or self._device.get("cloud_id")
+                or self._device.get("ip") or "device"))
+        self.device_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.device_label.setStyleSheet("font-weight: 600;")
+        self.device_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.device_label.setToolTip(self.device_label.text())
+
+        self.channel_combo = QComboBox()
+        count = max(1, int(channel_count or 1))
+        for index in range(1, count + 1):
+            self.channel_combo.addItem("CAM%02d" % index, index)
+        position = self.channel_combo.findData(int(channel or 1))
+        if position >= 0:
+            self.channel_combo.setCurrentIndex(position)
+
+        self.stream_combo = QComboBox()
+        self.stream_combo.addItem(tr("Main"), 0)
+        self.stream_combo.addItem(tr("Sub"), 1)
+        self.stream_combo.setCurrentIndex(1 if int(stream or 0) else 0)
+
+        self.type_combo = QComboBox()
+        for label, value in (
+                (tr("All"), "*"), (tr("Alarm"), "A"),
+                (tr("Motion"), "M"), (tr("Regular"), "R"),
+                (tr("Manual"), "H")):
+            self.type_combo.addItem(label, value)
+
+        now = QDateTime.currentDateTime()
+        self.start_date_edit = QDateEdit(now.date())
+        self.start_time_edit = QTimeEdit(QTime(0, 0, 0))
+        self.end_date_edit = QDateEdit(now.date())
+        self.end_time_edit = QTimeEdit(now.time())
+        for edit in (self.start_date_edit, self.end_date_edit):
+            edit.setDisplayFormat("yyyy-MM-dd")
+            edit.setCalendarPopup(True)
+        for edit in (self.start_time_edit, self.end_time_edit):
+            edit.setDisplayFormat("HH:mm:ss")
+            edit.setTimeRange(QTime(0, 0, 0), QTime(23, 59, 59))
+
+        self.event_radio = QRadioButton(tr("By Event"))
+        self.event_radio.setChecked(True)
+        self.time_radio = QRadioButton(tr("By Time"))
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.addButton(self.event_radio)
+        self.mode_group.addButton(self.time_radio)
+        self.time_radio.toggled.connect(self._mode_changed)
+        self.start_date_edit.dateChanged.connect(
+            self._sync_time_mode_date)
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(8)
+        mode_row.addWidget(self.event_radio)
+        mode_row.addWidget(self.time_radio)
+        mode_row.addStretch(1)
+
+        self.search_button = QPushButton(tr("Search"))
+        self.search_button.setMinimumHeight(28)
+        self.search_button.clicked.connect(self._search)
+        self.download_button = QPushButton(tr("Download"))
+        self.download_button.setMinimumHeight(28)
+        self.download_button.setEnabled(False)
+        self.download_button.clicked.connect(self._download_checked)
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(4)
+        action_row.addWidget(self.search_button, 1)
+        action_row.addWidget(self.download_button)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setRowWrapPolicy(
+            QFormLayout.RowWrapPolicy.WrapAllRows)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
+        form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setHorizontalSpacing(4)
+        form.setVerticalSpacing(4)
+        form.addRow(tr("Mode:"), mode_row)
+        form.addRow(tr("Channel:"), self.channel_combo)
+        form.addRow(tr("Stream:"), self.stream_combo)
+        form.addRow(tr("Type:"), self.type_combo)
+        form.addRow(
+            tr("Start:"),
+            self._date_time_widget(
+                self.start_date_edit, self.start_time_edit))
+        form.addRow(
+            tr("End:"),
+            self._date_time_widget(
+                self.end_date_edit, self.end_time_edit))
+        form.addRow(action_row)
+
+        self.table = QTableWidget(0, 2)
+        self.table.setHorizontalHeaderLabels(
+            [tr("Start"), tr("Size")])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(24)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(
+            1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.itemDoubleClicked.connect(
+            lambda *_: self._play_selected())
+        self.table.itemChanged.connect(
+            lambda *_: self._update_download_button())
+
+        self.status_label = QLabel(tr("Select a recording to play."))
+        self.status_label.setWordWrap(True)
+
+        left = QWidget()
+        left.setObjectName("PlaybackSidebar")
+        left.setMinimumWidth(200)
+        left.setMaximumWidth(300)
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(6, 6, 6, 6)
+        left_layout.setSpacing(6)
+        left_layout.addWidget(self.device_label)
+        left_layout.addLayout(form)
+        left_layout.addWidget(self.table, 1)
+        left_layout.addWidget(self.status_label)
+
+        self.title_label = QLabel(tr("Record playback"))
+        self.title_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.title_label.setStyleSheet("font-weight: 600;")
+        self.title_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.video_status = QLabel("")
+        self.video_status.setWordWrap(True)
+        self.video_status.setStyleSheet("color: palette(mid);")
+
+        self.video = VideoPanel()
+        self.video.controls_widget.hide()
+        self.video.setMinimumSize(480, 270)
+        self.video.status_changed.connect(self._on_video_status)
+        self.video.playback_started.connect(self._on_playback_started)
+        self.video.playback_finished.connect(self._on_playback_finished)
+        self.video.playback_progress.connect(self._on_playback_progress)
+        self.video.lost.connect(self._on_video_lost)
+        self.video.notice.connect(self.video_status.setText)
+
+        self.current_time_label = QLabel("00:00:00")
+        self.current_time_label.setObjectName("TimeLabel")
+        self.current_time_label.setMinimumWidth(72)
+        self.current_time_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.total_time_label = QLabel("00:00:00")
+        self.total_time_label.setObjectName("TimeLabel")
+        self.total_time_label.setMinimumWidth(72)
+        self.total_time_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        self.seek_slider = SeekSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.setSingleStep(1)
+        self.seek_slider.setPageStep(10)
+        self.seek_slider.setMinimumHeight(22)
+        self.seek_slider.setEnabled(False)
+        self.seek_slider.sliderPressed.connect(self._on_seek_pressed)
+        self.seek_slider.sliderMoved.connect(self._on_seek_moved)
+        self.seek_slider.sliderReleased.connect(self._on_seek_released)
+        self.seek_slider.setStyleSheet("""
+            QSlider::groove:horizontal {
+                height: 8px;
+                background: palette(midlight);
+                border-radius: 4px;
+            }
+            QSlider::sub-page:horizontal {
+                background: palette(highlight);
+                border-radius: 4px;
+            }
+            QSlider::handle:horizontal {
+                width: 16px;
+                margin: -6px 0;
+                border-radius: 10px;
+                background: palette(base);
+                border: 2px solid palette(highlight);
+            }
+            QSlider::handle:horizontal:hover {
+                background: palette(alternate-base);
+            }
+            QSlider::handle:horizontal:pressed {
+                background: palette(midlight);
+            }
+            QSlider::sub-page:horizontal:disabled {
+                background: palette(midlight);
+            }
+            QSlider::handle:horizontal:disabled {
+                border-color: palette(mid);
+                background: palette(midlight);
+            }
+        """)
+
+        self.slow_button = self._transport_button(
+            "«", tr("Slower"))
+        self.slow_button.setObjectName("SpeedButton")
+        self.slow_button.clicked.connect(
+            lambda: self._step_speed(0.5))
+        self.fast_button = self._transport_button(
+            "»", tr("Faster"))
+        self.fast_button.setObjectName("SpeedButton")
+        self.fast_button.clicked.connect(
+            lambda: self._step_speed(2.0))
+        self.speed_label = QLabel(self._speed_text(1.0))
+        self.speed_label.setObjectName("SpeedLabel")
+        self.speed_label.setMinimumWidth(38)
+        self.speed_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.back_button = self._transport_button(
+            icon=self.style().standardIcon(
+                QStyle.StandardPixmap.SP_MediaSeekBackward),
+            tooltip=tr("Back 10 s"))
+        self.back_button.setEnabled(False)
+        self.back_button.clicked.connect(
+            lambda: self._seek_relative(-10))
+        self.play_button = QToolButton()
+        self.play_button.setObjectName("PlayPrimary")
+        self.play_button.setAutoRaise(True)
+        self.play_button.setIcon(self.style().standardIcon(
+            QStyle.StandardPixmap.SP_MediaPlay))
+        self.play_button.setIconSize(QSize(18, 18))
+        self.play_button.setToolTip(tr("Play"))
+        self.play_button.setFixedSize(38, 38)
+        self.play_button.clicked.connect(self._toggle_playback)
+        self.forward_button = self._transport_button(
+            icon=self.style().standardIcon(
+                QStyle.StandardPixmap.SP_MediaSeekForward),
+            tooltip=tr("Forward 10 s"))
+        self.forward_button.setEnabled(False)
+        self.forward_button.clicked.connect(
+            lambda: self._seek_relative(10))
+        self.stop_button = self._transport_button(
+            icon=self.style().standardIcon(
+                QStyle.StandardPixmap.SP_MediaStop),
+            tooltip=tr("Stop"))
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self._stop_playback)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+        top_row.addWidget(self.current_time_label)
+        top_row.addWidget(self.seek_slider, 1)
+        top_row.addWidget(self.total_time_label)
+
+        separator = QFrame()
+        separator.setFrameShape(QFrame.Shape.VLine)
+        separator.setFrameShadow(QFrame.Shadow.Sunken)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.setSpacing(6)
+        bottom_row.addStretch(1)
+        bottom_row.addWidget(self.slow_button)
+        bottom_row.addWidget(self.speed_label)
+        bottom_row.addWidget(self.fast_button)
+        bottom_row.addWidget(separator)
+        bottom_row.addWidget(self.back_button)
+        bottom_row.addWidget(self.play_button)
+        bottom_row.addWidget(self.forward_button)
+        bottom_row.addWidget(self.stop_button)
+        bottom_row.addStretch(1)
+
+        transport = QFrame()
+        transport.setObjectName("TransportBar")
+        transport_layout = QVBoxLayout(transport)
+        transport_layout.setContentsMargins(10, 6, 10, 6)
+        transport_layout.setSpacing(2)
+        transport_layout.addLayout(top_row)
+        transport_layout.addLayout(bottom_row)
+        transport.setStyleSheet("""
+            QFrame#TransportBar {
+                background: palette(alternate-base);
+                border-top: 1px solid palette(mid);
+            }
+            QFrame#TransportBar QToolButton {
+                border: none;
+                border-radius: 7px;
+                padding: 5px;
+                font-size: 11pt;
+            }
+            QFrame#TransportBar QToolButton:hover {
+                background: rgba(45, 125, 210, 0.14);
+            }
+            QFrame#TransportBar QToolButton:pressed {
+                background: rgba(45, 125, 210, 0.28);
+            }
+            QFrame#TransportBar QToolButton:disabled {
+                color: palette(mid);
+            }
+            QFrame#TransportBar QToolButton#PlayPrimary {
+                background: palette(base);
+                border: 2px solid palette(highlight);
+                border-radius: 19px;
+                padding: 0;
+            }
+            QFrame#TransportBar QToolButton#PlayPrimary:hover {
+                background: palette(alternate-base);
+            }
+            QFrame#TransportBar QToolButton#PlayPrimary:pressed {
+                background: palette(midlight);
+            }
+            QFrame#TransportBar QToolButton#PlayPrimary:disabled {
+                background: palette(window);
+                border-color: palette(mid);
+            }
+            QLabel#TimeLabel {
+                color: palette(mid);
+                font-family: monospace;
+            }
+            QLabel#SpeedLabel {
+                color: palette(highlight);
+                font-weight: 600;
+            }
+            QFrame#TransportBar QToolButton#SpeedButton {
+                font-size: 14pt;
+                font-weight: 600;
+                color: palette(highlight);
+                border: 1px solid palette(midlight);
+                border-radius: 7px;
+            }
+            QFrame#TransportBar QToolButton#SpeedButton:hover {
+                background: rgba(45, 125, 210, 0.14);
+                border-color: palette(highlight);
+            }
+        """)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
+        right_layout.addWidget(self.title_label)
+        right_layout.addWidget(self.video, 1)
+        right_layout.addWidget(transport)
+        right_layout.addWidget(self.video_status)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([230, 890])
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(splitter)
+        self._update_play_button()
+
+    @staticmethod
+    def _speed_text(rate):
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError):
+            rate = 1.0
+        return "%g×" % rate
+
+    @staticmethod
+    def _date_time_widget(date_edit, time_edit):
+        widget = QWidget()
+        layout = QHBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addWidget(date_edit, 1)
+        time_edit.setFixedWidth(82)
+        layout.addWidget(time_edit)
+        return widget
+
+    def _transport_button(self, text="", tooltip="", icon=None):
+        button = QToolButton()
+        button.setAutoRaise(True)
+        if icon is not None:
+            button.setIcon(icon)
+            button.setIconSize(QSize(20, 20))
+        if text:
+            button.setText(text)
+        if tooltip:
+            button.setToolTip(tooltip)
+        button.setMinimumSize(30, 30)
+        return button
+
+    @staticmethod
+    def _file_size(value):
+        if isinstance(value, int):
+            return max(0, value)
+        text = str(value or "").strip()
+        if not text:
+            return 0
+        try:
+            if text.lower().startswith("0x"):
+                return int(text, 16)
+            return int(text, 10)
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def _size_text(value):
+        value = max(0, int(value or 0))
+        if value >= 1073741824:
+            return "%.1f GB" % (value / 1073741824.0)
+        if value >= 1048576:
+            return "%.1f MB" % (value / 1048576.0)
+        if value >= 1024:
+            return "%.1f KB" % (value / 1024.0)
+        return "%d B" % value
+
+    @staticmethod
+    def _parse_time(value):
+        try:
+            return datetime.strptime(
+                str(value or ""), "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _format_clock(seconds):
+        seconds = max(0, int(seconds or 0))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return "%02d:%02d:%02d" % (hours, minutes, seconds)
+
+    @staticmethod
+    def _short_time(value):
+        text = str(value or "")
+        if len(text) >= 19:
+            return text[5:19]
+        return text
+
+    def _set_status(self, text):
+        self.status_label.setText(str(text or ""))
+
+    def _sync_time_mode_date(self, *_args):
+        if self.time_radio.isChecked():
+            self.end_date_edit.setDate(self.start_date_edit.date())
+
+    def _clear_results(self):
+        self.table.setRowCount(0)
+        self._records = []
+        self._set_status(tr("Select a recording to play."))
+        self._update_download_button()
+
+    def _mode_changed(self, checked=False):
+        if self._closing:
+            return
+        time_mode = self.time_radio.isChecked()
+        self._search_mode = "time" if time_mode else "event"
+        self.end_date_edit.setEnabled(not time_mode)
+        self.type_combo.setEnabled(not time_mode)
+        if time_mode:
+            self.end_date_edit.setDate(self.start_date_edit.date())
+            self.start_time_edit.setTime(QTime(0, 0, 0))
+            self.end_time_edit.setTime(QTime(23, 59, 59))
+            index = self.type_combo.findData("*")
+            if index >= 0:
+                self.type_combo.setCurrentIndex(index)
+        if self._started:
+            self._stop_playback()
+        self._clear_results()
+
+    def _start_datetime(self):
+        return QDateTime(
+            self.start_date_edit.date(), self.start_time_edit.time())
+
+    def _end_datetime(self):
+        date = (self.start_date_edit.date()
+                if self.time_radio.isChecked()
+                else self.end_date_edit.date())
+        return QDateTime(date, self.end_time_edit.time())
+
+    def _checked_records(self):
+        result = []
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is None:
+                continue
+            if item.checkState() != Qt.CheckState.Checked:
+                continue
+            record = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(record, dict):
+                result.append(record)
+        return result
+
+    def _update_download_button(self):
+        if (self._closing or self._searching
+                or self._download_thread is not None):
+            self.download_button.setEnabled(False)
+            return
+        self.download_button.setEnabled(bool(self._checked_records()))
+
+    def _set_controls_enabled(self, enabled):
+        for widget in (
+                self.event_radio, self.time_radio, self.channel_combo,
+                self.stream_combo, self.type_combo,
+                self.start_date_edit, self.start_time_edit,
+                self.end_time_edit):
+            widget.setEnabled(enabled)
+        if enabled:
+            time_mode = self.time_radio.isChecked()
+            self.end_date_edit.setEnabled(not time_mode)
+            self.type_combo.setEnabled(not time_mode)
+        else:
+            self.end_date_edit.setEnabled(False)
+        self.search_button.setEnabled(enabled)
+        if not enabled:
+            self.download_button.setEnabled(False)
+
+    def _search(self):
+        if self._closing or self._searching:
+            return
+        thread = self._search_thread
+        if thread is not None and thread.isRunning():
+            return
+        begin = self._start_datetime().toString(
+            "yyyy-MM-dd HH:mm:ss")
+        end = self._end_datetime().toString(
+            "yyyy-MM-dd HH:mm:ss")
+        if end <= begin:
+            self._set_status(tr("Start date is after end date."))
+            return
+        time_mode = self.time_radio.isChecked()
+        self._search_mode = "time" if time_mode else "event"
+        self._search_begin = begin
+        self._search_end = end
+        self._search_channel = int(
+            self.channel_combo.currentData() or 1) - 1
+        self._search_stream = "Sub" if int(
+            self.stream_combo.currentData() or 0) else "Main"
+        event = "*" if time_mode else str(
+            self.type_combo.currentData() or "*")
+        self._searching = True
+        self._set_controls_enabled(False)
+        self._set_status(tr("Searching recordings..."))
+        self.table.setRowCount(0)
+        self._records = []
+        self._update_play_button()
+        self._update_download_button()
+        thread = NetipPlaybackSearchThread(
+            self._device, self._username, self._password,
+            self._search_channel, begin, end,
+            stream=1 if self._search_stream == "Sub" else 0,
+            event=event,
+            parent=self)
+        thread.records.connect(self._on_records)
+        thread.failed.connect(self._on_search_failed)
+        thread.finished.connect(self._on_search_finished)
+        self._search_thread = thread
+        thread.start()
+
+    def _on_search_finished(self):
+        thread = self.sender()
+        current = thread is self._search_thread
+        if current:
+            self._search_thread = None
+            self._searching = False
+            if not self._closing:
+                self._set_controls_enabled(True)
+                self._update_download_button()
+        if thread is not None:
+            thread.deleteLater()
+
+    def _on_search_failed(self, text):
+        if self._closing:
+            return
+        self._set_status(tr("Search failed: ") + str(text))
+
+    def _add_record_row(self, record, checked=False):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        begin = str(record.get("BeginTime") or "")
+        end = str(record.get("EndTime") or "")
+        name = str(record.get("FileName") or "")
+        begin_dt = self._parse_time(begin)
+        end_dt = self._parse_time(end)
+        seconds = 0
+        if begin_dt is not None and end_dt is not None:
+            seconds = max(0, int(
+                (end_dt - begin_dt).total_seconds()))
+        duration = self._format_clock(seconds)
+        start_item = QTableWidgetItem(self._short_time(begin))
+        start_item.setFlags(
+            start_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        start_item.setCheckState(
+            Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        tooltip = begin
+        if end:
+            tooltip += "\n" + end
+        if duration != "00:00:00":
+            tooltip += "\n" + duration
+        segments = record.get("segments")
+        if isinstance(segments, list) and len(segments) > 1:
+            tooltip += "\n%d fragments" % len(segments)
+        if name:
+            tooltip += "\n" + name
+        start_item.setToolTip(tooltip)
+        start_item.setData(Qt.ItemDataRole.UserRole, record)
+        size_item = QTableWidgetItem(
+            self._size_text(self._file_size(record.get("FileLength"))))
+        size_item.setToolTip(name)
+        self.table.setItem(row, 0, start_item)
+        self.table.setItem(row, 1, size_item)
+        return row
+
+    def _on_records(self, records):
+        if self._closing:
+            return
+        records = [dict(record) for record in (records or [])
+                   if isinstance(record, dict)]
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        self._records = []
+        if self._search_mode == "time":
+            total = 0
+            for record in records:
+                total += self._file_size(record.get("FileLength"))
+            codec = "h264"
+            for record in records:
+                name = str(record.get("FileName") or "").lower()
+                if name.endswith((".h265", ".265", ".hevc")):
+                    codec = "h265"
+                    break
+            if records:
+                record = {
+                    "BeginTime": self._search_begin,
+                    "EndTime": self._search_end,
+                    "FileLength": total,
+                    "FileName": "",
+                    "segments": records,
+                    "mode": "ByTime",
+                    "codec": codec,
+                }
+                self._records = [record]
+                self._add_record_row(record, checked=True)
+        else:
+            self._records = records
+            for record in records:
+                self._add_record_row(record, checked=False)
+        self.table.blockSignals(False)
+        if self._records:
+            self.table.selectRow(0)
+            count = len(self._records)
+            self._set_status(
+                tr("1 recording") if count == 1
+                else tr("%d recordings") % count)
+        else:
+            self._set_status(tr("No recordings found."))
+        self._update_play_button()
+        self._update_download_button()
+
+    def _selected_record(self):
+        row = self.table.currentRow()
+        if row < 0 and self.table.rowCount():
+            row = 0
+        if row < 0:
+            return None
+        item = self.table.item(row, 0)
+        if item is None:
+            return None
+        record = item.data(Qt.ItemDataRole.UserRole)
+        return record if isinstance(record, dict) else None
+
+    def _play_selected(self):
+        record = self._selected_record()
+        if not isinstance(record, dict):
+            self._set_status(tr("Select a recording to play."))
+            return
+        self._play_record(record)
+
+    def _download_checked(self):
+        if self._closing or self._download_thread is not None:
+            return
+        records = self._checked_records()
+        if not records:
+            self._set_status(tr("Check at least one fragment to download."))
+            return
+        channel = (
+            self._search_channel if self._search_begin
+            else int(self.channel_combo.currentData() or 1) - 1)
+        stream = (
+            self._search_stream if self._search_begin
+            else ("Sub" if int(self.stream_combo.currentData() or 0)
+                  else "Main"))
+        dialog = PlaybackDownloadDialog(
+            self._device, channel, records, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        jobs = dialog.jobs()
+        if not jobs:
+            return
+        thread = NetipPlaybackDownloadThread(
+            self._device, self._username, self._password,
+            channel, stream, jobs, self)
+        progress = QProgressDialog(
+            tr("Downloading..."), tr("Cancel"), 0, 1000, self)
+        progress.setWindowTitle(tr("Download recordings"))
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+        self._download_thread = thread
+        self._download_progress = progress
+        self._download_cancelled = False
+        self._download_files = []
+        self._download_warnings = []
+        self.download_button.setEnabled(False)
+        thread.progress.connect(self._on_download_progress)
+        thread.status.connect(self._on_download_status)
+        thread.message.connect(self._download_warnings.append)
+        thread.failed.connect(self._download_warnings.append)
+        thread.file_done.connect(
+            lambda path, _size: self._download_files.append(path))
+        thread.finished.connect(self._download_finished)
+        progress.canceled.connect(self._cancel_download)
+        thread.start()
+
+    def _on_download_progress(self, done, total):
+        progress = self._download_progress
+        if progress is None:
+            return
+        if total > 0:
+            progress.setValue(min(1000, int(done * 1000 / total)))
+        else:
+            progress.setValue(0)
+
+    def _on_download_status(self, text):
+        progress = self._download_progress
+        if progress is not None:
+            progress.setLabelText(tr(text))
+
+    def _cancel_download(self):
+        self._download_cancelled = True
+        thread = self._download_thread
+        if thread is not None:
+            self._set_status(tr("Cancelling..."))
+            thread.cancel()
+        progress = self._download_progress
+        if progress is not None:
+            progress.setLabelText(tr("Cancelling..."))
+
+    def _download_finished(self):
+        thread = self._download_thread
+        self._download_thread = None
+        files = list(getattr(self, "_download_files", []))
+        warnings = list(getattr(self, "_download_warnings", []))
+        self._download_files = []
+        self._download_warnings = []
+        progress = self._download_progress
+        self._download_progress = None
+        if progress is not None:
+            progress.close()
+            progress.deleteLater()
+        if thread is not None:
+            thread.deleteLater()
+        self._update_download_button()
+        if self._closing:
+            return
+        if self._download_cancelled and not files:
+            self._set_status(tr("Download cancelled."))
+            return
+        lines = []
+        if files:
+            lines.append(tr("Downloaded %d file(s):") % len(files))
+            lines.extend(files)
+        if warnings:
+            if lines:
+                lines.append("")
+            lines.append(tr("Warnings:"))
+            lines.extend(str(item) for item in warnings)
+        if files:
+            self._set_status(tr("Download complete"))
+            QMessageBox.information(
+                self, tr("Download recordings"),
+                "\n".join(lines))
+        else:
+            self._set_status(tr("Download failed."))
+            QMessageBox.warning(
+                self, tr("Download recordings"),
+                "\n".join(lines) if lines else tr("Download failed."))
+
+    def _reset_clock(self, offset=0.0):
+        self._position = max(0.0, float(offset))
+        self._segment_offset = self._position
+        self._clock_started = None
+        self._update_position_ui(self._position)
+
+    def _prepare_timeline(self, begin, end):
+        self._file_begin = self._parse_time(begin)
+        self._file_end = self._parse_time(end)
+        if (self._file_begin is not None and self._file_end is not None
+                and self._file_end > self._file_begin):
+            self._duration_secs = (
+                self._file_end - self._file_begin).total_seconds()
+        else:
+            self._duration_secs = 0.0
+        duration = max(0, int(self._duration_secs))
+        if duration > 0:
+            self.seek_slider.setRange(0, duration)
+            self.seek_slider.setEnabled(True)
+            self.total_time_label.setText(self._format_clock(duration))
+        else:
+            self.seek_slider.setRange(0, 1000)
+            self.seek_slider.setEnabled(False)
+            self.total_time_label.setText("--:--:--")
+        self.seek_slider.setValue(0)
+        self.current_time_label.setText(self._format_clock(0))
+
+    def _play_record(self, record):
+        if not VideoPanel.available():
+            self._set_status(tr("No video decoder is available."))
+            return
+        record = dict(record)
+        filename = str(record.get("FileName") or "")
+        begin = str(record.get("BeginTime") or "")
+        end = str(record.get("EndTime") or "")
+        size = self._file_size(record.get("FileLength"))
+        codec = str(record.get("codec") or "").strip().lower()
+        if codec not in ("h264", "h265"):
+            codec = "h265" if filename.lower().endswith(
+                (".h265", ".265", ".hevc")) else "h264"
+        by_time = (str(record.get("mode") or "").lower() == "bytime"
+                   or not filename)
+        self._current_record = record
+        self._play_channel = (
+            self._search_channel if self._search_begin
+            else int(self.channel_combo.currentData() or 1) - 1)
+        self._play_stream = (
+            self._search_stream if self._search_begin
+            else ("Sub" if int(self.stream_combo.currentData() or 0)
+                  else "Main"))
+        self._play_codec = codec
+        self._file_size_bytes = size
+        if by_time:
+            begin_dt = self._parse_time(begin)
+            end_dt = self._parse_time(end)
+            if begin_dt is not None and end_dt is not None:
+                self._file_label = "%s ch%d %s - %s" % (
+                    self.device_label.text(), self._play_channel + 1,
+                    begin_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    end_dt.strftime("%H:%M:%S"))
+            else:
+                self._file_label = "%s ch%d" % (
+                    self.device_label.text(), self._play_channel + 1)
+        else:
+            self._file_label = "%s ch%d %s" % (
+                self.device_label.text(), self._play_channel + 1,
+                self._short_time(begin))
+        self._speed = 1.0
+        self._speed_label_update()
+        self._paused = False
+        self._prepare_timeline(begin, end)
+        self._seek_pending = False
+        self.title_label.setText(
+            tr("Playing: ") + self._file_label)
+        self._set_status(tr("Loading recording..."))
+        self._start_segment(
+            0.0, by_time=by_time, size=0 if by_time else size)
+
+    def _start_segment(self, offset, by_time, size, seek=False):
+        if not isinstance(self._current_record, dict):
+            return False
+        if self._file_begin is not None:
+            begin_dt = self._file_begin + timedelta(seconds=offset)
+            begin = begin_dt.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            begin = str(self._current_record.get("BeginTime") or "")
+        end = str(self._current_record.get("EndTime") or "")
+        filename = str(self._current_record.get("FileName") or "")
+        if by_time:
+            filename = ""
+        playback = {
+            "filename": filename,
+            "begin": begin,
+            "end": end,
+            "stream": self._play_stream,
+            "size": 0 if by_time else size,
+            "codec": self._play_codec,
+            "label": self._file_label,
+            "mode": "ByTime" if by_time else "ByName",
+        }
+        started = self.video.start_playback(
+            self._device, self._username, self._password, playback,
+            stream=self._play_stream, channel=self._play_channel)
+        if not started:
+            self._started = False
+            self._set_status(tr("No video decoder is available."))
+            return False
+        self._started = True
+        self._speed_label_update()
+        if self._speed != 1.0:
+            self.video.set_playback_speed(self._speed)
+        self._reset_clock(offset)
+        self._seek_pending = bool(seek)
+        self._clock_timer.stop()
+        self._update_play_button()
+        self.stop_button.setEnabled(True)
+        seekable = self._duration_secs > 0
+        self.back_button.setEnabled(seekable)
+        self.forward_button.setEnabled(seekable)
+        if self._paused:
+            self.video.pause_playback(True)
+        return True
+
+    def _on_playback_started(self):
+        if self._closing or not self._started:
+            return
+        self._seek_pending = False
+        if self._paused:
+            self._clock_started = None
+            self._clock_timer.stop()
+            self._set_status(tr("Paused"))
+            return
+        self._clock_started = time.monotonic()
+        if self._duration_secs > 0:
+            self._clock_timer.start()
+        self._set_status(tr("Playing"))
+
+    def _current_seconds(self):
+        if self._clock_started is None:
+            return min(self._duration_secs,
+                       max(0.0, self._position))
+        elapsed = time.monotonic() - self._clock_started
+        position = self._segment_offset + elapsed * self._speed
+        if self._duration_secs > 0:
+            position = min(self._duration_secs, position)
+        return max(0.0, position)
+
+    def _freeze_clock(self):
+        self._position = self._current_seconds()
+        self._clock_started = None
+        self._clock_timer.stop()
+
+    def _tick(self):
+        if (not self._started or self._paused or self._seeking
+                or self._clock_started is None):
+            return
+        position = self._current_seconds()
+        self._position = position
+        self._update_position_ui(position)
+        if self._duration_secs > 0 and position >= self._duration_secs:
+            self._clock_timer.stop()
+
+    def _update_position_ui(self, position):
+        if self._duration_secs <= 0:
+            return
+        seconds = max(0, min(int(self._duration_secs), int(position)))
+        if not self._seeking:
+            self.seek_slider.setValue(seconds)
+            self.current_time_label.setText(
+                self._format_clock(seconds))
+
+    def _on_seek_pressed(self):
+        if not self._started:
+            return
+        self._seeking = True
+
+    def _on_seek_moved(self, value):
+        if not self._started:
+            return
+        self._seeking = True
+        self.current_time_label.setText(
+            self._format_clock(value))
+
+    def _on_seek_released(self):
+        if not self._started:
+            self._seeking = False
+            return
+        value = self.seek_slider.value()
+        self._seeking = False
+        self._seek_to(float(value))
+
+    def _seek_relative(self, delta):
+        if not self._started or self._duration_secs <= 0:
+            return
+        self._seek_to(self._current_seconds() + delta)
+
+    def _seek_to(self, seconds):
+        if not self._started or self._duration_secs <= 0:
+            return
+        seconds = max(0.0, min(self._duration_secs - 0.5, float(seconds)))
+        if abs(seconds - self._current_seconds()) < 1.0:
+            self._update_position_ui(seconds)
+            return
+        was_paused = self._paused
+        self._paused = False
+        self._seek_pending = True
+        self._position = seconds
+        self._segment_offset = seconds
+        self._clock_started = None
+        self._clock_timer.stop()
+        self.seek_slider.setValue(int(seconds))
+        self.current_time_label.setText(
+            self._format_clock(seconds))
+        self._set_status(tr("Seeking..."))
+        if not self._start_segment(
+                seconds, by_time=True, size=0, seek=True):
+            self._seek_pending = False
+            return
+        if was_paused:
+            self._paused = True
+            self._clock_started = None
+            self._position = seconds
+            self._clock_timer.stop()
+            self.video.pause_playback(True)
+            self._update_play_button()
+            self._set_status(tr("Paused"))
+
+    def _step_speed(self, factor):
+        self._set_speed(self._speed * factor)
+
+    def _set_speed(self, rate):
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError):
+            return
+        rate = max(0.25, min(8.0, rate))
+        if abs(rate - self._speed) < 0.001:
+            return
+        if (self._started and not self._paused
+                and self._clock_started is not None):
+            self._freeze_clock()
+            self._clock_started = time.monotonic()
+            self._clock_timer.start()
+        self._speed = rate
+        self.video.set_playback_speed(rate)
+        self._speed_label_update()
+        self._set_status(tr("Speed: ") + self._speed_text(rate))
+
+    def _speed_label_update(self):
+        self.speed_label.setText(self._speed_text(self._speed))
+        self.slow_button.setEnabled(self._speed > 0.25)
+        self.fast_button.setEnabled(self._speed < 8.0)
+
+    def _update_play_button(self):
+        playing = self._started and not self._paused
+        icon = (QStyle.StandardPixmap.SP_MediaPause if playing
+                else QStyle.StandardPixmap.SP_MediaPlay)
+        self.play_button.setIcon(self.style().standardIcon(icon))
+        self.play_button.setToolTip(tr("Pause") if playing else tr("Play"))
+        self.play_button.setEnabled(self._started or bool(self._records))
+
+    def _toggle_playback(self):
+        if self._closing:
+            return
+        if not self._started:
+            self._play_selected()
+            return
+        self._paused = not self._paused
+        if self._paused:
+            self._freeze_clock()
+            self.video.pause_playback(True)
+            self._set_status(tr("Paused"))
+        else:
+            self.video.pause_playback(False)
+            if not self._seek_pending:
+                self._clock_started = time.monotonic()
+                if self._duration_secs > 0:
+                    self._clock_timer.start()
+            self._set_status(tr("Playing"))
+        self._update_play_button()
+
+    def _stop_playback(self):
+        self._started = False
+        self._paused = False
+        self._seeking = False
+        self._seek_pending = False
+        self._clock_timer.stop()
+        self._clock_started = None
+        self._position = 0.0
+        self._segment_offset = 0.0
+        self.video.stop()
+        self._update_play_button()
+        self.stop_button.setEnabled(False)
+        self.back_button.setEnabled(False)
+        self.forward_button.setEnabled(False)
+        self.seek_slider.setEnabled(False)
+        self.seek_slider.setValue(0)
+        self.current_time_label.setText(self._format_clock(0))
+        self.title_label.setText(tr("Record playback"))
+        self._set_status(tr("Playback stopped"))
+
+    def _on_playback_progress(self, received, total):
+        if (self._closing or not self._started
+                or self._duration_secs > 0):
+            return
+        if total > 0:
+            position = min(1000, int(received * 1000 / total))
+            self.seek_slider.setValue(position)
+            self.current_time_label.setText(
+                "%d%%" % (position // 10))
+        else:
+            self.current_time_label.setText(
+                self._size_text(received))
+
+    def _on_playback_finished(self):
+        if self._closing or not self._started:
+            return
+        self._started = False
+        self._paused = False
+        self._clock_timer.stop()
+        self._clock_started = None
+        if self._duration_secs > 0:
+            self._position = self._duration_secs
+            self.seek_slider.setValue(int(self._duration_secs))
+            self.current_time_label.setText(
+                self._format_clock(self._duration_secs))
+            self.seek_slider.setEnabled(False)
+        self.back_button.setEnabled(False)
+        self.forward_button.setEnabled(False)
+        self._update_play_button()
+        self._set_status(tr("End of record"))
+
+    def _on_video_status(self, text):
+        self.video_status.setText(str(text or ""))
+        lowered = str(text or "").lower()
+        if not self._started:
+            return
+        fatal = lowered.startswith(
+            ("error:", "video error:", "playback failed:",
+             "no video decoder"))
+        if not fatal:
+            return
+        self._clock_timer.stop()
+        if self._seek_pending:
+            self._seek_pending = False
+            self._set_status(tr("Seek is not supported by this device."))
+            QTimer.singleShot(0, self._restart_from_start)
+            return
+        self._started = False
+        self._paused = False
+        self.back_button.setEnabled(False)
+        self.forward_button.setEnabled(False)
+        self.seek_slider.setEnabled(False)
+        self._update_play_button()
+
+    def _restart_from_start(self):
+        if (self._closing or not self._started
+                or not isinstance(self._current_record, dict)):
+            return
+        record = dict(self._current_record)
+        speed = self._speed
+        self._play_record(record)
+        if abs(speed - 1.0) >= 0.001:
+            self._set_speed(speed)
+
+    def _on_video_lost(self, text):
+        if self._closing:
+            return
+        self._clock_timer.stop()
+        self._clock_started = None
+        self._set_status(tr("Playback connection lost: ") + str(text))
+        self._started = False
+        self._paused = False
+        self.back_button.setEnabled(False)
+        self.forward_button.setEnabled(False)
+        self.seek_slider.setEnabled(False)
+        self._update_play_button()
+
+    def closeEvent(self, event):
+        self._closing = True
+        self._clock_timer.stop()
+        download = self._download_thread
+        self._download_thread = None
+        if download is not None:
+            download.cancel()
+            if download.isRunning():
+                download.wait(5000)
+        progress = self._download_progress
+        self._download_progress = None
+        if progress is not None:
+            progress.close()
+            progress.deleteLater()
+        thread = self._search_thread
+        self._search_thread = None
+        if thread is not None:
+            thread.cancel()
+            if thread.isRunning():
+                thread.wait(4000)
+        self.video.stop(wait=True)
+        super().closeEvent(event)
+
+
+class CapabilitiesDialog(QDialog):
+    def __init__(self, capabilities, device="", parent=None):
+        super().__init__(parent)
+        if isinstance(capabilities, list) and capabilities:
+            capabilities = capabilities[0]
+        self._capabilities = (
+            capabilities if isinstance(capabilities, dict) else {})
+        title = tr("Device capabilities")
+        if device:
+            title += " — %s" % device
+        self.setWindowTitle(title)
+        self.resize(1100, 780)
+        self._groups = []
+        self._rows = []
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText(tr("Filter fields..."))
+        self.search_edit.textChanged.connect(self._filter)
+        header = QHBoxLayout()
+        header.addWidget(QLabel("SystemFunction:"))
+        header.addWidget(self.search_edit, 1)
+
+        container = QWidget()
+        self._build(container)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(container)
+        scroll.verticalScrollBar().setStyleSheet(THIN_SCROLLBAR_STYLE)
+
+        copy_button = QPushButton("Copy JSON")
+        copy_button.clicked.connect(self._copy)
+        close_button = QPushButton("Close")
+        close_button.clicked.connect(self.accept)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(copy_button)
+        buttons.addWidget(close_button)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(header)
+        layout.addWidget(scroll, 1)
+        layout.addLayout(buttons)
+
+    @staticmethod
+    def _flatten(prefix, value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                name = "%s.%s" % (prefix, key) if prefix else str(key)
+                yield from CapabilitiesDialog._flatten(name, child)
+        else:
+            yield prefix, value
+
+    @staticmethod
+    def _value_text(value):
+        if isinstance(value, bool):
+            return "Yes" if value else "No"
+        if value is None:
+            return "—"
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False, default=str)
+        return str(value)
+
+    def _build(self, container):
+        sections = []
+        for section, values in self._capabilities.items():
+            if isinstance(values, dict):
+                fields = list(self._flatten("", values))
+            else:
+                fields = [("", values)]
+            if fields:
+                sections.append((str(section), fields))
+        outer = QHBoxLayout(container)
+        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setSpacing(8)
+        columns = (QVBoxLayout(), QVBoxLayout())
+        for column in columns:
+            column.setSpacing(8)
+            outer.addLayout(column, 1)
+        if not sections:
+            columns[0].addWidget(
+                QLabel("No SystemFunction capabilities returned."))
+            columns[0].addStretch(1)
+            columns[1].addStretch(1)
+            return
+        heights = [0, 0]
+        for section, fields in sections:
+            group = QGroupBox(section)
+            group.setStyleSheet(GROUP_BOX_STYLE)
+            form = QFormLayout(group)
+            form.setFieldGrowthPolicy(
+                QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            form.setHorizontalSpacing(8)
+            form.setVerticalSpacing(2)
+            for field, value in fields:
+                field_label = QLabel((field or section) + ":")
+                value_text = self._value_text(value)
+                value_label = QLabel(value_text)
+                value_label.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse)
+                if isinstance(value, bool):
+                    value_label.setStyleSheet(
+                        "color: #2E7D32; font-weight: bold;" if value
+                        else "color: #9E9E9E;")
+                elif isinstance(value, (dict, list)):
+                    value_label.setWordWrap(True)
+                form.addRow(field_label, value_label)
+                self._rows.append(
+                    (section, group, field_label, value_label, value_text))
+            self._groups.append((section, group))
+            column = 0 if heights[0] <= heights[1] else 1
+            columns[column].addWidget(group)
+            heights[column] += len(fields) + 2
+        for column in columns:
+            column.addStretch(1)
+
+    def _filter(self, text):
+        query = str(text or "").strip().casefold()
+        visible = set()
+        for section, _group, field_label, value_label, value_text in self._rows:
+            match = (not query or query in section.casefold()
+                     or query in field_label.text().casefold()
+                     or query in value_text.casefold())
+            field_label.setVisible(match)
+            value_label.setVisible(match)
+            if match:
+                visible.add(section)
+        for section, group in self._groups:
+            group.setVisible(section in visible)
+
+    def _copy(self):
+        QApplication.clipboard().setText(json.dumps(
+            self._capabilities, indent=2, ensure_ascii=False, default=str))
 
 
 class QueryConsoleDialog(QDialog):
@@ -10840,6 +13572,24 @@ class MainWindow(QMainWindow):
         self.snap_button.clicked.connect(self._open_snapshot)
         self.video_button = QPushButton("START VIDEO")
         self.video_button.clicked.connect(self._toggle_video)
+        self.playback_menu = QMenu(self)
+        self.playback_action = self.playback_menu.addAction("Playback...")
+        self.playback_action.triggered.connect(self._open_playback)
+        self.playback_menu_button = QToolButton()
+        self.playback_menu_button.setArrowType(Qt.ArrowType.DownArrow)
+        self.playback_menu_button.setPopupMode(
+            QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.playback_menu_button.setMenu(self.playback_menu)
+        self.playback_menu_button.setToolTip("Playback")
+        self.playback_menu_button.setFixedWidth(24)
+        self.playback_menu_button.setMinimumHeight(
+            self.video_button.sizeHint().height())
+        video_control = QWidget()
+        video_control_layout = QHBoxLayout(video_control)
+        video_control_layout.setContentsMargins(0, 0, 0, 0)
+        video_control_layout.setSpacing(0)
+        video_control_layout.addWidget(self.video_button)
+        video_control_layout.addWidget(self.playback_menu_button)
 
         self.stream_main_radio = QRadioButton("Main")
         self.stream_sub_radio = QRadioButton("Sub")
@@ -10856,7 +13606,7 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.export_button)
         bottom.addWidget(self.rtsp_button)
         bottom.addWidget(self.snap_button)
-        bottom.addWidget(self.video_button)
+        bottom.addWidget(video_control)
         bottom.addWidget(QLabel("Channel:"))
         bottom.addWidget(self.channel_combo)
         bottom.addWidget(QLabel("Stream:"))
@@ -11393,6 +14143,8 @@ class MainWindow(QMainWindow):
         self.system_logs_button.clicked.connect(self._view_logs)
         self.system_erase_logs_button = QPushButton("Erase logs")
         self.system_erase_logs_button.clicked.connect(self._erase_logs)
+        self.system_caps_button = QPushButton("Capabilities")
+        self.system_caps_button.clicked.connect(self._show_capabilities)
         self.system_recovery_button = QPushButton("Recovery")
         self.system_recovery_button.setToolTip(
             "Build an XM-DVR recovery image (.img) from a firmware .bin.")
@@ -11430,7 +14182,7 @@ class MainWindow(QMainWindow):
 
         for button in (self.system_import_button, self.system_export_button,
                        self.system_reset_button, self.system_logs_button,
-                       self.system_erase_logs_button,
+                       self.system_erase_logs_button, self.system_caps_button,
                        self.system_recovery_button, self.system_dump_button,
                        self.system_open_dir_button):
             button.setMaximumWidth(84)
@@ -11594,9 +14346,10 @@ class MainWindow(QMainWindow):
         right_buttons.addWidget(self.system_reset_button, 2, 0)
         right_buttons.addWidget(self.system_logs_button, 3, 0)
         right_buttons.addWidget(self.system_erase_logs_button, 4, 0)
-        right_buttons.addWidget(self.system_recovery_button, 5, 0)
-        right_buttons.addWidget(self.system_dump_button, 6, 0)
-        right_buttons.addWidget(self.system_open_dir_button, 7, 0)
+        right_buttons.addWidget(self.system_caps_button, 5, 0)
+        right_buttons.addWidget(self.system_recovery_button, 6, 0)
+        right_buttons.addWidget(self.system_dump_button, 7, 0)
+        right_buttons.addWidget(self.system_open_dir_button, 8, 0)
         self.system_buttons_grid = right_buttons
 
         buttons_area = QHBoxLayout()
@@ -14041,8 +16794,9 @@ class MainWindow(QMainWindow):
         buttons = (
             self.system_import_button, self.system_export_button,
             self.system_reset_button, self.system_logs_button,
-            self.system_erase_logs_button, self.system_recovery_button,
-            self.system_dump_button, self.system_open_dir_button)
+            self.system_erase_logs_button, self.system_caps_button,
+            self.system_recovery_button, self.system_dump_button,
+            self.system_open_dir_button)
         width = max(84, max(button.sizeHint().width()
                             for button in buttons) + 10)
         for button in buttons:
@@ -14101,7 +16855,8 @@ class MainWindow(QMainWindow):
         for widget in (self.system_sync_button, self.system_channels_button,
                        self.system_reboot_button, self.system_import_button,
                        self.system_export_button, self.system_reset_button,
-                       self.system_logs_button, self.system_erase_logs_button):
+                       self.system_logs_button, self.system_erase_logs_button,
+                       self.system_caps_button):
             widget.setEnabled(not busy)
         if not busy:
             self._update_channels_button()
@@ -16011,6 +18766,26 @@ class MainWindow(QMainWindow):
             self._message("Config reset: Ret=%s%s" % (
                 ret, " (%s)" % text if text else ""))
 
+    def _show_capabilities(self):
+        device = self._system_target()
+        if not isinstance(device, dict):
+            self._message("No device selected — pick a table row first.")
+            return
+        self._start_system_action(
+            "capabilities", device=device,
+            label="Reading capabilities from",
+            on_fetched=self._on_capabilities_fetched)
+
+    def _on_capabilities_fetched(self, payload):
+        device = self._system_target()
+        label = ""
+        if isinstance(device, dict):
+            label = str(device.get("ip") or device.get("cloud_id") or "")
+        capabilities = payload.get("system_function") if isinstance(
+            payload, dict) else None
+        dialog = CapabilitiesDialog(capabilities, label, self)
+        dialog.exec()
+
     def _recovery_image(self):
         dialog = RecoveryDialog(self)
         dialog.exec()
@@ -16281,11 +19056,36 @@ class MainWindow(QMainWindow):
             "cloud_upgrade_list", label="Checking cloud upgrade for",
             device=device, on_fetched=self._on_cloud_versions)
 
+    @staticmethod
+    def _version_payload_has_text(value):
+        """True when a version payload contains at least one non-empty field."""
+        if isinstance(value, str):
+            return bool(value.strip())
+        if isinstance(value, dict):
+            return any(
+                MainWindow._version_payload_has_text(child)
+                for key, child in value.items()
+                if key not in ("Ret", "SessionID", "Name"))
+        if isinstance(value, list):
+            return any(
+                MainWindow._version_payload_has_text(child)
+                for child in value)
+        return False
+
     def _on_cloud_versions(self, payload):
-        reply = payload.get("version_list")
-        version = reply.get("OPVersionList") if isinstance(reply, dict) else None
-        if not version:
-            self._message("No cloud upgrade info (device may not support it).")
+        reply = (payload.get("version_list")
+                 if isinstance(payload, dict) else None)
+        if not isinstance(reply, dict):
+            self._message("Cloud upgrade: error searching for update.")
+            return
+        ret = reply.get("Ret")
+        if isinstance(ret, int) and ret != 100:
+            self._message(
+                "Cloud upgrade: error searching for update (Ret=%s)." % ret)
+            return
+        version = reply.get("OPVersionList")
+        if not self._version_payload_has_text(version):
+            self._message("Cloud upgrade: error searching for update.")
             return
         text = json.dumps(version, indent=2, ensure_ascii=False)
         if len(text) > 1200:
@@ -16920,6 +19720,36 @@ class MainWindow(QMainWindow):
         else:
             self._message("RTSP URL copied (no RTSP app available): %s" % url)
 
+    def _open_playback(self):
+        if self._connected_identity is None:
+            self._message("Connect a device first.")
+            return
+        device = self._device_by_identity(self._connected_identity)
+        if not isinstance(device, dict):
+            self._message("Connect a device first.")
+            return
+        if not VideoPanel.available():
+            self._message("No video decoder is available.")
+            return
+        existing = getattr(self, "_playback_window", None)
+        if existing is not None:
+            existing.close()
+        username, password = self._device_credentials(device)
+        window = PlaybackWindow(
+            device, username, password, self._channel_count,
+            self._channel(), self._stream(), self)
+        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        window.destroyed.connect(
+            lambda *_, w=window: self._clear_playback_window(w))
+        self._playback_window = window
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _clear_playback_window(self, window):
+        if getattr(self, "_playback_window", None) is window:
+            self._playback_window = None
+
     def _toggle_video(self):
         if self.video_panel.is_active():
             self._stop_video()
@@ -17500,6 +20330,11 @@ class MainWindow(QMainWindow):
             ptz_thread.wait(10000)
         if hasattr(self, "db_panel"):
             self.db_panel.stop()
+        playback_window = getattr(self, "_playback_window", None)
+        self._playback_window = None
+        if playback_window is not None:
+            playback_window.close()
+            playback_window.deleteLater()
         channels_dialog = self._channels_dialog
         self._channels_dialog = None
         if channels_dialog is not None:
