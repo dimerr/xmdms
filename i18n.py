@@ -89,6 +89,8 @@ RU = {
     "Split:": "Сетка:",
     "Split view:": "Сетка:",
     "Maximized:": "Развёрнут:",
+    "Previous channels": "Предыдущие каналы",
+    "Next channels": "Следующие каналы",
     "Double-click to maximize": "Дважды щёлкните, чтобы развернуть",
     "Database": "База данных",
     "Devices": "Устройства",

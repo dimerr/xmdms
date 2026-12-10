@@ -10878,6 +10878,7 @@ class VideoPanel(QWidget):
         self._channel = 0
         self._available_channels = 16
         self._split_count = 1
+        self._split_start = 0
         self._split_active = False
         self._device = None
         self._username = "admin"
@@ -10987,6 +10988,22 @@ class VideoPanel(QWidget):
                 if count == 1:
                     button.setChecked(True)
             self.split_group.idClicked.connect(self._split_selected)
+            controls.addSpacing(4)
+            self.split_prev_button = QPushButton("<")
+            self.split_prev_button.setFixedWidth(30)
+            self.split_prev_button.setToolTip(tr("Previous channels"))
+            self.split_prev_button.setEnabled(False)
+            self.split_prev_button.clicked.connect(self._split_previous)
+            controls.addWidget(self.split_prev_button)
+            self.split_next_button = QPushButton(">")
+            self.split_next_button.setFixedWidth(30)
+            self.split_next_button.setToolTip(tr("Next channels"))
+            self.split_next_button.setEnabled(False)
+            self.split_next_button.clicked.connect(self._split_next)
+            controls.addWidget(self.split_next_button)
+            self.split_page_label = QLabel("")
+            self.split_page_label.setStyleSheet("color: #808080;")
+            controls.addWidget(self.split_page_label)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -11481,6 +11498,12 @@ class VideoPanel(QWidget):
             return
         for button in self.split_buttons:
             button.setEnabled(bool(enabled))
+        if enabled:
+            self._update_split_nav()
+        elif hasattr(self, "split_prev_button"):
+            self.split_prev_button.setEnabled(False)
+            self.split_next_button.setEnabled(False)
+            self.split_page_label.setText("")
 
     def _select_split_button(self, count):
         if self._compact or not hasattr(self, "split_group"):
@@ -11488,6 +11511,49 @@ class VideoPanel(QWidget):
         button = self.split_group.button(int(count))
         if button is not None:
             button.setChecked(True)
+
+    def _split_pages(self, count=None):
+        try:
+            count = int(count if count is not None else self._split_count)
+        except (TypeError, ValueError):
+            count = 4
+        if count <= 1:
+            return 1
+        total = max(1, self._available_channels)
+        return max(1, (total + count - 1) // count)
+
+    def _update_split_nav(self):
+        if self._compact or not hasattr(self, "split_prev_button"):
+            return
+        active = self._split_active and self._split_count > 1
+        pages = self._split_pages(self._split_count) if active else 1
+        enabled = active and pages > 1
+        self.split_prev_button.setEnabled(enabled)
+        self.split_next_button.setEnabled(enabled)
+        if enabled:
+            page = self._split_start // self._split_count + 1
+            self.split_page_label.setText("%d/%d" % (page, pages))
+        else:
+            self.split_page_label.setText("")
+
+    def _split_previous(self):
+        self._split_step(-1)
+
+    def _split_next(self):
+        self._split_step(1)
+
+    def _split_step(self, direction):
+        if self._compact or not self._split_active:
+            return
+        count = self._split_count
+        if count <= 1:
+            return
+        pages = self._split_pages(count)
+        if pages <= 1:
+            self._update_split_nav()
+            return
+        page = (self._split_start // count + direction) % pages
+        self._start_split(count, start=page * count)
 
     def _split_selected(self, count):
         if self._compact:
@@ -11497,6 +11563,7 @@ class VideoPanel(QWidget):
         except (TypeError, ValueError):
             return
         if count <= 1:
+            self._split_start = 0
             if not self._split_active:
                 self._select_split_button(1)
                 return
@@ -11514,9 +11581,10 @@ class VideoPanel(QWidget):
             return
         if not self._split_active:
             self._stop_main_stream()
+        self._split_start = 0
         self._start_split(count)
 
-    def _start_split(self, count):
+    def _start_split(self, count, start=None):
         if self._compact:
             return False
         try:
@@ -11527,6 +11595,16 @@ class VideoPanel(QWidget):
             count = 4
         self.split_wall.stop(wait=True)
         self._split_count = count
+        if start is None:
+            pages = self._split_pages(count)
+            page = min(max(0, self._split_start // count), pages - 1)
+            self._split_start = page * count
+        else:
+            try:
+                start = int(start)
+            except (TypeError, ValueError):
+                start = 0
+            self._split_start = max(0, start)
         self._split_active = True
         self._reset_focus()
         self.focus_button.setEnabled(False)
@@ -11538,23 +11616,32 @@ class VideoPanel(QWidget):
             self._set_split_enabled(False)
             self.view_stack.setCurrentWidget(self._stack)
             self._select_split_button(1)
+            self._update_split_nav()
             return False
         stream = "Sub" if count > 4 else self._stream
         self.split_wall.start(
             self._device, self._username, self._password, stream,
-            count, self._available_channels)
-        self._set_status("%s %d — %s" % (
-            tr("Split view:"), count, tr(stream)))
+            count, self._available_channels,
+            start_channel=self._split_start)
+        pages = self._split_pages(count)
+        page = self._split_start // count + 1
+        suffix = " (%d/%d)" % (page, pages) if pages > 1 else ""
+        self._set_status("%s %d — %s%s" % (
+            tr("Split view:"), count, tr(stream), suffix))
+        self._update_split_nav()
         return True
 
-    def _on_wall_maximized(self, maximized, index):
+    def _on_wall_maximized(self, maximized, channel):
         if maximized:
             self._set_status("%s %d — %s" % (
-                tr("Maximized:"), index + 1, tr("Main")))
+                tr("Maximized:"), channel + 1, tr("Main")))
             return
         stream = "Sub" if self._split_count > 4 else self._stream
-        self._set_status("%s %d — %s" % (
-            tr("Split view:"), self._split_count, tr(stream)))
+        pages = self._split_pages(self._split_count)
+        page = self._split_start // self._split_count + 1
+        suffix = " (%d/%d)" % (page, pages) if pages > 1 else ""
+        self._set_status("%s %d — %s%s" % (
+            tr("Split view:"), self._split_count, tr(stream), suffix))
 
     def _leave_split(self, wait=False):
         if self._compact:
@@ -11563,6 +11650,7 @@ class VideoPanel(QWidget):
         if self._split_active or self.split_wall.is_active():
             self.split_wall.stop(wait=wait)
         self._split_active = False
+        self._update_split_nav()
 
     def _start_thread(self, playback=None):
         if not self.available():
@@ -12017,6 +12105,7 @@ class VideoWall(QWidget):
         self._views.setCurrentWidget(self._grid_page)
         self._tiles = []
         self._tile_by_index = {}
+        self._channel_by_index = {}
         self._containers = []
         self._columns = 2
         self._max_container = None
@@ -12057,14 +12146,16 @@ class VideoWall(QWidget):
         # itself is running on substreams.
         if tile._stream != "Main" or not tile.is_active():
             self._start_tile(tile, index, "Main")
-        self.maximized_changed.emit(True, index)
+        self.maximized_changed.emit(
+            True, self._channel_by_index.get(index, index))
 
     def _start_tile(self, tile, index, stream):
         if self._device is None:
             return
+        channel = self._channel_by_index.get(index, index)
         tile.start(
             self._device, self._username, self._password,
-            stream=stream, channel=index)
+            stream=stream, channel=channel)
 
     def restore_maximized(self):
         container = self._max_container
@@ -12081,9 +12172,11 @@ class VideoWall(QWidget):
         self._max_container = None
         self._max_index = None
         self._views.setCurrentWidget(self._grid_page)
-        self.maximized_changed.emit(False, index)
+        self.maximized_changed.emit(
+            False, self._channel_by_index.get(index, index))
 
-    def start(self, device, username, password, stream, count, channels):
+    def start(self, device, username, password, stream, count, channels,
+              start_channel=0):
         self.stop(wait=True)
         self._device = device
         self._username = username
@@ -12091,6 +12184,10 @@ class VideoWall(QWidget):
         self._stream = stream
         count = max(1, min(36, int(count)))
         channels = max(0, int(channels))
+        try:
+            start_channel = max(0, int(start_channel))
+        except (TypeError, ValueError):
+            start_channel = 0
         columns = self.COLUMNS.get(count)
         if columns is None:
             columns = max(1, int(math.ceil(math.sqrt(count))))
@@ -12102,14 +12199,15 @@ class VideoWall(QWidget):
             self._grid.setRowStretch(row, 1)
         for index in range(count):
             container = WallTile()
+            channel = start_channel + index
             container.activated.connect(
                 lambda idx=index: self.toggle_maximized(idx))
             self._containers.append(container)
-            if index < channels:
+            if channel < channels:
                 layout = QVBoxLayout(container)
                 layout.setContentsMargins(0, 0, 0, 0)
                 layout.setSpacing(0)
-                label = QLabel(str(index + 1))
+                label = QLabel(str(channel + 1))
                 label.setStyleSheet(
                     "color: #E0E0E0; background-color: #202020; "
                     "padding: 1px 4px;")
@@ -12120,9 +12218,10 @@ class VideoWall(QWidget):
                 layout.addWidget(tile, 1)
                 tile.start(
                     device, username, password, stream=stream,
-                    channel=index)
+                    channel=channel)
                 self._tiles.append(tile)
                 self._tile_by_index[index] = tile
+                self._channel_by_index[index] = channel
                 container.setToolTip(tr("Double-click to maximize"))
             else:
                 label = QLabel("—")
@@ -12146,6 +12245,7 @@ class VideoWall(QWidget):
         tiles = self._tiles
         self._tiles = []
         self._tile_by_index = {}
+        self._channel_by_index = {}
         self._containers = []
         # Tiles own their threads and media objects; stop them synchronously
         # before the containing widgets are deleted.
