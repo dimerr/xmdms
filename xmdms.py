@@ -85,6 +85,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QProgressDialog,
     QPushButton,
     QRadioButton,
@@ -550,6 +551,8 @@ def encode_vbr_bitrate(resolution, compression, quality, fps, gop, max_fps):
         gop * max_fps + ENCODE_IFRAME_EQ_PFRAME - 1)
 SOFIA_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 RESULT_CODES = {
+    0: "OK",
+    9: "Upgrade start failed",
     100: "OK",
     101: "Unknown error",
     102: "Version not supported",
@@ -566,6 +569,10 @@ RESULT_CODES = {
     205: "User is locked",
     208: "Invalid input",
     502: "Illegal command",
+    518: "Cloud check failed",
+    528: "Cloud service is not available",
+    529: "Cloud service is busy",
+    530: "Cloud service returned an error",
     602: "Need to restart the application",
     603: "Need to restart the system",
     604: "Error writing file",
@@ -853,6 +860,24 @@ def _log_payload(value):
             return "<%d bytes>" % len(value)
         return bytes(value).decode("utf-8", "replace")
     return value
+
+
+def _ipc_debug(message):
+    if not os.environ.get("XM_IPC_DEBUG"):
+        return
+    text = "IPC %s" % message
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    try:
+        path = os.path.join(
+            os.path.expanduser("~"), "xmdms_ipc_debug.log")
+        with open(path, "a", encoding="utf-8") as log:
+            log.write("%s %s\n" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), text))
+    except OSError:
+        pass
 
 
 def install_query_logger():
@@ -1799,6 +1824,7 @@ class NetipThread(QThread):
     applied = Signal(dict)
     failed = Signal(str)
     progress = Signal(str)
+    ipc_progress = Signal(dict)
     connected = Signal(str)
 
     def __init__(self, action, address, username, password, cloud_id=None,
@@ -1844,6 +1870,685 @@ class NetipThread(QThread):
                     value = reply[0]
         return value
 
+    @staticmethod
+    def _ipc_payload(camera, name, channel):
+        """Build a NETIP request for one IPC channel.
+
+        The 2250/2252/2260/2262 handlers read SessionID from the JSON body,
+        not only from the packet header, so include it explicitly.
+        """
+        body = {"Channel": int(channel)}
+        try:
+            session = int(getattr(camera, "session", 0) or 0)
+        except (TypeError, ValueError):
+            session = 0
+        return {
+            "Name": name,
+            name: body,
+            "SessionID": "0x%08X" % session,
+        }
+
+    @staticmethod
+    def _ipc_session_matches(camera, reply):
+        if not isinstance(reply, dict):
+            return True
+        value = reply.get("SessionID")
+        if value is None:
+            return True
+        try:
+            return int(str(value), 0) == int(
+                getattr(camera, "session", -1) or -1)
+        except (TypeError, ValueError):
+            return True
+
+    @staticmethod
+    def _ipc_number(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _terminal_state(state):
+        if state is None:
+            return False
+        try:
+            number = int(state)
+        except (TypeError, ValueError):
+            text = str(state).lower()
+            return any(word in text for word in (
+                "complete", "success", "done", "finish"))
+        return number in (5, 6, 8) or number > 8
+
+    @staticmethod
+    def _ipc_progress_fields(reply):
+        if not isinstance(reply, dict):
+            return False
+        return any(
+            reply.get(key) is not None for key in (
+                "State", "DownloadFile", "DownloadProgress", "Progress",
+                "UpgradeProcess", "BurnProgress", "Process", "Percent",
+                "Percentage"))
+
+    @classmethod
+    def _ipc_progress_object(cls, reply):
+        """Find the dict carrying progress fields in a possibly nested reply."""
+        keys = ("State", "DownloadFile", "DownloadProgress", "Progress",
+                "UpgradeProcess", "BurnProgress", "Process", "Percent",
+                "Percentage")
+        if not isinstance(reply, dict):
+            return {}
+        if any(reply.get(key) is not None for key in keys):
+            return reply
+        for value in reply.values():
+            if isinstance(value, dict):
+                found = cls._ipc_progress_object(value)
+                if any(found.get(key) is not None for key in keys):
+                    return found
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        found = cls._ipc_progress_object(item)
+                        if any(found.get(key) is not None for key in keys):
+                            return found
+            elif isinstance(value, str) and value.lstrip().startswith("{"):
+                try:
+                    parsed = json.loads(value)
+                except (TypeError, ValueError):
+                    continue
+                found = cls._ipc_progress_object(parsed)
+                if any(found.get(key) is not None for key in keys):
+                    return found
+        return reply
+
+    @classmethod
+    def _ipc_progress_payload(cls, channel, msgid, reply):
+        data = cls._ipc_progress_object(reply)
+        download = data.get("DownloadFile")
+        if download is None:
+            download = data.get("DownloadProgress")
+        if download is None:
+            download = data.get("Progress")
+        upgrade = data.get("UpgradeProcess")
+        if upgrade is None:
+            upgrade = data.get("BurnProgress")
+        process = data.get("Process")
+        if process is None:
+            process = data.get("Percent")
+        if process is None:
+            process = data.get("Percentage")
+        state = data.get("State")
+        state_code = cls._ipc_number(state)
+        if state_code is None:
+            state_code = state
+        reply_channel = cls._ipc_number(data.get("Channel"))
+        if reply_channel is None:
+            reply_channel = cls._ipc_number(reply.get("Channel"))
+        ret = data.get("Ret")
+        if ret is None:
+            ret = reply.get("Ret")
+        return {
+            "channel": channel if reply_channel is None else reply_channel,
+            "msgid": msgid,
+            "state": state_code,
+            "download": download,
+            "upgrade": upgrade,
+            "process": process,
+            "ret": ret,
+        }
+
+    @staticmethod
+    def _ipc_set_timeout(camera, value):
+        try:
+            camera.timeout = float(value)
+        except (TypeError, ValueError):
+            pass
+        sock = getattr(camera, "socket", None)
+        if sock is not None:
+            try:
+                sock.settimeout(value)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _ipc_send_no_wait(camera, msg, payload):
+        """Send a request and leave its reply queued for the caller.
+
+        dvrip's ``send(wait_response=False)`` keeps its busy lock held, so
+        release it here.  Camera classes without the flag fall back to a
+        normal send and the consumed reply is returned instead.
+        """
+        try:
+            camera.send(msg, payload, wait_response=False)
+        except TypeError:
+            return camera.send(msg, payload)
+        finally:
+            busy = getattr(camera, "busy", None)
+            release = getattr(busy, "release", None)
+            if callable(release):
+                try:
+                    release()
+                except Exception:
+                    pass
+        return None
+
+    @staticmethod
+    def _guard_camera_send(camera):
+        """Release dvrip's busy lock when a send loses the connection.
+
+        dvrip's send() returns None on a dead socket without releasing its
+        busy condition, so the next command would block forever.
+        """
+        original = getattr(camera, "send", None)
+        if not callable(original) or getattr(original, "_xm_busy_guard", False):
+            return
+
+        def guarded(*args, **kwargs):
+            wait = kwargs.get("wait_response", True)
+            if len(args) >= 3:
+                wait = args[2]
+            try:
+                return original(*args, **kwargs)
+            finally:
+                if wait is not False:
+                    busy = getattr(camera, "busy", None)
+                    release = getattr(busy, "release", None)
+                    if callable(release):
+                        try:
+                            release()
+                        except (RuntimeError, AttributeError):
+                            pass
+
+        guarded._xm_busy_guard = True
+        camera.send = guarded
+
+    @staticmethod
+    def _channel_map_matches(expected, actual):
+        if not isinstance(actual, list) or len(actual) != len(expected):
+            return False
+
+        def decoder(entry):
+            value = entry.get("Decoder") if isinstance(entry, dict) else None
+            if isinstance(value, list):
+                value = value[0] if value and isinstance(value[0], dict) else None
+            return value if isinstance(value, dict) else None
+
+        for want, have in zip(expected, actual):
+            if not isinstance(want, dict) or not isinstance(have, dict):
+                return False
+            if bool(want.get("Enable")) != bool(have.get("Enable")):
+                return False
+            want_decoder = decoder(want)
+            have_decoder = decoder(have)
+            if want_decoder is None or have_decoder is None:
+                if want_decoder is None and have_decoder is None:
+                    continue
+                return False
+            for key in ("IPAddress", "Port", "Channel"):
+                if str(want_decoder.get(key)) != str(have_decoder.get(key)):
+                    return False
+        return True
+
+    def _reconnect_camera(self, camera):
+        self.progress.emit("NVR connection lost; reconnecting...")
+        try:
+            camera.close()
+        except Exception:
+            pass
+        camera.session = 0
+        camera.packet_count = 0
+        try:
+            camera._traffic = None
+        except Exception:
+            pass
+        delay = 2.0
+        for attempt in range(6):
+            if self._cancelled:
+                return False
+            self.progress.emit(
+                "Reconnecting to the NVR (%d/6)..." % (attempt + 1))
+            time.sleep(delay)
+            try:
+                camera.connect(timeout=self._timeout)
+                if camera.login():
+                    try:
+                        camera.alive.cancel()
+                    except Exception:
+                        pass
+                    self._guard_camera_send(camera)
+                    self.progress.emit("Reconnected to the NVR")
+                    return True
+            except Exception:
+                pass
+            try:
+                camera.close()
+            except Exception:
+                pass
+            delay = min(delay * 2.0, 10.0)
+        return False
+
+    @staticmethod
+    def _ipc_send_raw(camera, packet):
+        encrypt = getattr(camera, "_crypto_encrypt_packet", None)
+        if callable(encrypt):
+            try:
+                packet = encrypt(packet)
+            except Exception:
+                pass
+        camera.socket_send(packet)
+
+    @classmethod
+    def _ipc_recv_raw_details(cls, camera, rcvd):
+        receive = getattr(camera, "receive_json", None)
+        read = getattr(camera, "receive_with_timeout", None)
+        if callable(receive) and callable(read):
+            header = read(20)
+            if not header or len(header) < 20:
+                return None, 0
+            try:
+                _, _, _, _, msgid, length = struct.unpack(
+                    "BB2xII2xHI", header)
+            except struct.error:
+                return None, 0
+            reply = receive(length, msgid)
+            _ipc_debug("raw msgid=%s type=%s reply=%r" % (
+                msgid, type(reply).__name__, reply))
+            if isinstance(reply, list):
+                for item in reply:
+                    if isinstance(item, dict) and item:
+                        reply = item
+                        break
+            if isinstance(reply, dict) and reply:
+                return reply, msgid
+            return None, msgid
+        reply, remaining = camera.recv_json(rcvd)
+        if isinstance(rcvd, bytearray) and isinstance(
+                remaining, (bytes, bytearray)):
+            rcvd[:] = remaining
+        return reply, 0
+
+    @classmethod
+    def _ipc_recv_raw(cls, camera, rcvd):
+        reply, _ = cls._ipc_recv_raw_details(camera, rcvd)
+        return reply
+
+    @staticmethod
+    def _ipc_timeout(camera, minimum=15.0):
+        try:
+            current = float(getattr(camera, "timeout", 0) or 0)
+        except (TypeError, ValueError):
+            current = 0.0
+        value = max(current, minimum)
+        camera.timeout = value
+        sock = getattr(camera, "socket", None)
+        if sock is not None:
+            try:
+                sock.settimeout(value)
+            except Exception:
+                pass
+        return value
+
+    @classmethod
+    def _ipc_version_fields(cls, value, keys=None):
+        if keys is None:
+            keys = ("SoftWareVersion", "SoftwareVersion",
+                    "FirmwareVersion", "Version", "BuildTime",
+                    "BuildDate")
+        if isinstance(value, dict):
+            for key in keys:
+                if value.get(key):
+                    return True
+            for child in value.values():
+                if cls._ipc_version_fields(child, keys):
+                    return True
+        elif isinstance(value, list):
+            return any(cls._ipc_version_fields(child, keys)
+                       for child in value)
+        return False
+
+    def _ipc_info_reply(self, camera, channel):
+        reply = camera.send(2260, self._ipc_payload(
+            camera, "OPFileUpgradeIPCReq", channel))
+        has_version = self._ipc_version_fields(
+            reply, ("SoftWareVersion", "SoftwareVersion",
+                    "FirmwareVersion", "Version"))
+        if (isinstance(reply, dict) and reply.get("Ret") == 100
+                and not has_version):
+            # A few NVRs expose the per-channel SystemInfo instead.
+            try:
+                fallback = camera.get_command(
+                    "SystemInfo.[%d]" % int(channel), 1020)
+            except Exception:
+                fallback = None
+            if (isinstance(fallback, dict)
+                    and self._ipc_version_fields(fallback)):
+                reply["OPFileUpgradeIPCReq"] = fallback
+        return reply
+
+    def _ipc_info(self, camera, channel):
+        self.progress.emit("Reading IPC channel %d" % (int(channel) + 1))
+        return self._ipc_info_reply(camera, channel)
+
+    def _ipc_cloud_start(self, camera, channel, rcvd):
+        """Send 2252 and classify the first reply.
+
+        Returns ``(kind, reply, msgid)`` where *kind* is ``progress`` (the
+        reply is the first 2256/2257 packet), ``started`` (2253 accepted),
+        ``finish`` (a result arrived first), ``retry`` (transient start
+        failure) or ``start-error``.
+        """
+        self._ipc_set_timeout(camera, 4.0)
+        payload = self._ipc_payload(
+            camera, "OPCloudUpgradeIPCReq", channel)
+        _ipc_debug("cloud start channel=%s session=%s payload=%r" % (
+            channel, getattr(camera, "session", None), payload))
+        immediate = self._ipc_send_no_wait(camera, 2252, payload)
+        pending = []
+        if isinstance(immediate, dict):
+            pending.append((immediate, 0))
+        ack = None
+        last = None
+        deadline = time.time() + 20
+        while not self._cancelled and time.time() < deadline:
+            if pending:
+                reply, msgid = pending.pop(0)
+            else:
+                reply, msgid = self._ipc_recv_raw_details(camera, rcvd)
+            if not isinstance(reply, dict):
+                time.sleep(0.2)
+                continue
+            last = reply
+            data = self._ipc_progress_object(reply)
+            ret = self._ipc_number(data.get("Ret"))
+            if ret is None:
+                ret = self._ipc_number(reply.get("Ret"))
+            state = data.get("State")
+            if state is None:
+                state = reply.get("State")
+            terminal = self._terminal_state(state)
+            if msgid == 2253:
+                if ret in (0, 100, 515):
+                    # The NVR acknowledges before it actually starts the
+                    # cloud task; wait briefly for progress or a failure.
+                    ack = reply
+                    deadline = min(deadline, time.time() + 8)
+                    continue
+                if ret == 0x206:
+                    return "finish", reply, 2258
+                if ret in (9, 0x1FF):
+                    return "retry", reply, 2253
+                return "start-error", reply, 2253
+            if msgid == 2258:
+                if (ret in (0, 100, 515) or terminal or ret == 0x206):
+                    return "finish", reply, 2258
+                if ret == 9:
+                    return "retry", reply, 2258
+                return "start-error", reply, 2258
+            if msgid in (2256, 2257):
+                return "progress", reply, msgid
+            if ret == 0x206:
+                return "finish", reply, 2258
+            if self._ipc_progress_fields(reply):
+                return "progress", reply, msgid or 2257
+            if ret in (0, 100, 515):
+                ack = reply
+                deadline = min(deadline, time.time() + 8)
+                continue
+            if ret == 9:
+                return "retry", reply, 0
+            if isinstance(ret, int) and not 0 <= ret <= 100:
+                return "start-error", reply, 0
+            # A bare percentage without a message id is ambiguous; keep
+            # listening instead of failing the start.
+        if ack is not None:
+            return "started", ack, 2253
+        return "retry", last, 0
+
+    def _ipc_cloud_upgrade(self, camera, channel):
+        channel = int(channel)
+        self._ipc_timeout(camera, 30.0)
+        self.progress.emit(
+            "Starting cloud upgrade on channel %d" % (channel + 1))
+        rcvd = bytearray()
+        pending = []
+        attempts = 4
+        retry_delays = (4.0, 10.0, 20.0)
+        start_reply = None
+        start_msgid = 2253
+        for attempt in range(attempts):
+            if self._cancelled:
+                return
+            if attempt:
+                delay = retry_delays[
+                    min(attempt - 1, len(retry_delays) - 1)]
+                self.progress.emit(
+                    "Cloud upgrade on channel %d is not ready; retrying "
+                    "in %d s" % (channel + 1, int(delay)))
+                pause_until = time.time() + delay
+                while not self._cancelled and time.time() < pause_until:
+                    time.sleep(0.2)
+                if self._cancelled:
+                    return
+                rcvd = bytearray()
+                pending = []
+            kind, reply, msgid = self._ipc_cloud_start(
+                camera, channel, rcvd)
+            if kind == "retry":
+                start_reply = reply or start_reply
+                start_msgid = msgid
+                continue
+            if kind == "start-error":
+                self.applied.emit({"ipc_cloud_upgrade": {
+                    "channel": channel, "reply": reply,
+                    "stage": "start", "msgid": msgid}})
+                return
+            if kind == "finish":
+                data = self._ipc_progress_object(reply)
+                ret = self._ipc_number(data.get("Ret"))
+                if ret is None:
+                    ret = self._ipc_number(reply.get("Ret"))
+                state = data.get("State")
+                if state is None:
+                    state = reply.get("State")
+                if ret != 0x206 and isinstance(reply, dict):
+                    self.ipc_progress.emit(
+                        self._ipc_progress_payload(channel, 2258, reply))
+                self.applied.emit({"ipc_cloud_upgrade": {
+                    "channel": channel, "reply": reply,
+                    "ret": ret, "state": state,
+                    "stage": "finish", "msgid": 2258}})
+                return
+            if kind == "progress":
+                pending.append((reply, msgid))
+            start_reply = reply
+            start_msgid = msgid
+            break
+        else:
+            self.applied.emit({"ipc_cloud_upgrade": {
+                "channel": channel,
+                "reply": start_reply or {"Ret": None},
+                "stage": "start", "msgid": start_msgid}})
+            return
+        self.ipc_progress.emit({"channel": channel, "stage": "started"})
+        last = start_reply
+        last_msgid = start_msgid
+        stage = "finish"
+        finished = False
+        last_data = time.time()
+        last_ret = None
+        last_state = None
+        download_done_at = None
+        waiting = False
+        deadline = time.time() + 15 * 60
+        try:
+            alive_time = float(getattr(camera, "alive_time", 20) or 20)
+        except (TypeError, ValueError):
+            alive_time = 20.0
+        keep_interval = max(10.0, alive_time - 2.0)
+        self._ipc_set_timeout(camera, min(30.0, max(5.0, keep_interval)))
+        last_keepalive = time.time()
+        while not self._cancelled and time.time() < deadline:
+            if (time.time() - last_data >= keep_interval
+                    and time.time() - last_keepalive >= keep_interval):
+                self._ipc_send_no_wait(camera, 1006, {
+                    "Name": "KeepAlive",
+                    "SessionID": "0x%08X" % (self._ipc_number(
+                        getattr(camera, "session", 0)) or 0),
+                })
+                last_keepalive = time.time()
+            if pending:
+                reply, msgid = pending.pop(0)
+            else:
+                reply, msgid = self._ipc_recv_raw_details(camera, rcvd)
+            if msgid == 1006:
+                continue
+            if not isinstance(reply, dict):
+                if not waiting and time.time() - last_data >= 30:
+                    waiting = True
+                    self.ipc_progress.emit({
+                        "channel": channel, "stage": "waiting"})
+                if (download_done_at is not None
+                        and time.time() - download_done_at >= 20):
+                    finished = True
+                    break
+                if time.time() - last_data >= 600:
+                    stage = "timeout"
+                    break
+                time.sleep(0.2)
+                continue
+            last_data = time.time()
+            waiting = False
+            last = reply
+            last_msgid = msgid
+            payload = self._ipc_progress_payload(channel, msgid, reply)
+            download = payload["download"]
+            upgrade = payload["upgrade"]
+            process = payload["process"]
+            state_code = payload["state"]
+            reply_ret = self._ipc_number(payload.get("ret"))
+            terminal_state = self._terminal_state(state_code)
+            success_ret = reply_ret in (100, 515)
+            last_ret = reply_ret
+            last_state = state_code
+            self.ipc_progress.emit(payload)
+            if terminal_state:
+                finished = True
+                break
+            if msgid == 2258:
+                finished = True
+                break
+            if msgid in (2256, 2257):
+                if msgid == 2256:
+                    if success_ret:
+                        # Download finished; give the NVR a short grace
+                        # period to report the upgrade stage.
+                        download_done_at = time.time()
+                    continue
+                download_done_at = None
+                if success_ret:
+                    finished = True
+                    break
+                if (isinstance(process, (int, float))
+                        and process >= 100):
+                    finished = True
+                    break
+                if (isinstance(upgrade, (int, float))
+                        and upgrade >= 100):
+                    finished = True
+                    break
+                continue
+            has_progress = any(
+                value is not None
+                for value in (download, upgrade, process))
+            if not has_progress:
+                # Keep-alives and unrelated replies are not results.
+                continue
+            if success_ret:
+                finished = True
+                break
+            if (isinstance(reply_ret, int)
+                    and reply_ret not in (0, 100, 515)
+                    and not (0 <= reply_ret <= 100)):
+                finished = True
+                break
+            if (isinstance(upgrade, (int, float))
+                    and upgrade >= 100):
+                finished = True
+                break
+        if not finished and not self._cancelled:
+            stage = "timeout"
+        self.applied.emit({"ipc_cloud_upgrade": {
+            "channel": channel, "reply": last, "stage": stage,
+            "ret": last_ret, "state": last_state,
+            "msgid": last_msgid}})
+
+    def _ipc_file_upgrade(self, camera, channel, filename):
+        channel = int(channel)
+        self._ipc_timeout(camera)
+        try:
+            size = os.path.getsize(filename)
+        except OSError as error:
+            self.failed.emit("Cannot read firmware file: %s" % error)
+            return
+        info = self._ipc_info(camera, channel)
+        ret = info.get("Ret") if isinstance(info, dict) else None
+        if ret != 100:
+            self.applied.emit({"ipc_file_upgrade": {
+                "channel": channel, "reply": info, "stage": "info"}})
+            return
+        payload = self._ipc_payload(
+            camera, "OPFileUpgradeIPCReq", channel)
+        self.progress.emit("Starting IPC upgrade on channel %d" % (channel + 1))
+        start = camera.send(2262, payload)
+        ret = start.get("Ret") if isinstance(start, dict) else None
+        if ret != 100:
+            self.applied.emit({"ipc_file_upgrade": {
+                "channel": channel, "reply": start, "stage": "start"}})
+            return
+        packet_size = 0x8000
+        block = 0
+        sent = 0
+        digest = hashlib.md5()
+        rcvd = bytearray()
+        with open(filename, "rb") as handle:
+            while True:
+                if self._cancelled:
+                    return
+                chunk = handle.read(packet_size)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                header = struct.pack(
+                    "BB2xIIxBHI", 255, 0, camera.session, block, 0,
+                    2264, len(chunk))
+                self._ipc_send_raw(camera, header + chunk)
+                block += 1
+                sent += len(chunk)
+                self.progress.emit("Uploading IPC channel %d: %d%%" % (
+                    channel + 1, int(sent * 100 / max(1, size))))
+                reply = self._ipc_recv_raw(camera, rcvd)
+                if isinstance(reply, dict):
+                    reply_ret = reply.get("Ret")
+                    if (isinstance(reply_ret, int)
+                            and reply_ret not in (100, 515)):
+                        self.applied.emit({"ipc_file_upgrade": {
+                            "channel": channel, "reply": reply,
+                            "stage": "data", "sent": sent}})
+                        return
+        self.progress.emit("Finalizing IPC upgrade on channel %d" % (channel + 1))
+        header = struct.pack(
+            "BB2xIIxBHI", 255, 0, camera.session, block, 1,
+            2264, 16)
+        self._ipc_send_raw(camera, header + digest.digest())
+        final = None
+        try:
+            final = self._ipc_recv_raw(camera, rcvd)
+        except Exception:
+            final = None
+        self.applied.emit({"ipc_file_upgrade": {
+            "channel": channel, "reply": final or start,
+            "stage": "finish", "sent": sent, "size": size}})
+
     def run(self):
         if DVRIPCam is None:
             self.failed.emit("python-dvr (dvrip.py) is not available")
@@ -1875,6 +2580,14 @@ class NetipThread(QThread):
                 if not self._cancelled:
                     self.failed.emit(login_failure_text(camera))
                 return
+            # dvrip starts a background keep-alive timer after login.  It
+            # reads packets with camera.send(), which would steal upgrade
+            # progress notifications from this thread.
+            try:
+                camera.alive.cancel()
+            except Exception:
+                pass
+            self._guard_camera_send(camera)
             if not self._cancelled:
                 self.connected.emit(self._cloud_id or self._address)
             action = self._action
@@ -2237,6 +2950,75 @@ class NetipThread(QThread):
                                "OPReqVersion": self._changes.get("version")}),
                 })
                 return
+            if action == "ipc_versions":
+                channels = self._changes.get("channels") or []
+                results = {}
+                total = max(1, len(channels))
+                for index, channel in enumerate(channels):
+                    if self._cancelled:
+                        return
+                    try:
+                        number = int(channel)
+                    except (TypeError, ValueError):
+                        continue
+                    self.progress.emit(
+                        "Reading IPC channel %d (%d/%d)" % (
+                            number + 1, index + 1, total))
+                    try:
+                        reply = self._ipc_info_reply(camera, number)
+                    except Exception as error:
+                        reply = {"Ret": None, "Error": str(error)}
+                    results[number] = reply
+                self.fetched.emit({"ipc_versions": results})
+                return
+            if action == "ipc_cloud_check":
+                channels = self._changes.get("channels") or []
+                results = {}
+                total = max(1, len(channels))
+                for index, channel in enumerate(channels):
+                    if self._cancelled:
+                        return
+                    try:
+                        number = int(channel)
+                    except (TypeError, ValueError):
+                        continue
+                    self.progress.emit(
+                        "Checking cloud firmware for channel %d (%d/%d)" % (
+                            number + 1, index + 1, total))
+                    self._ipc_timeout(camera)
+                    try:
+                        reply = camera.send(2250, self._ipc_payload(
+                            camera, "OPVersionReq", number))
+                    except Exception as error:
+                        reply = {"Ret": None, "Error": str(error)}
+                    results[number] = {"mode": "2250", "reply": reply}
+                self.fetched.emit({"ipc_cloud": results})
+                return
+            if action == "ipc_cloud_upgrade":
+                channel = int(self._changes.get("channel") or 0)
+                try:
+                    self._ipc_cloud_upgrade(camera, channel)
+                except Exception as error:
+                    self.failed.emit(
+                        "Cloud upgrade failed: %s: %s" % (
+                            type(error).__name__, error))
+                return
+            if action == "ipc_file_upgrade":
+                channel = int(self._changes.get("channel") or 0)
+                filename = str(self._changes.get("filename") or "")
+                if not filename:
+                    self.failed.emit("No firmware file selected")
+                    return
+                if not os.path.isfile(filename):
+                    self.failed.emit("Firmware file not found: %s" % filename)
+                    return
+                try:
+                    self.progress.emit("Connecting to NVR for IPC upgrade")
+                    self._ipc_file_upgrade(camera, channel, filename)
+                except Exception as error:
+                    self.failed.emit("IPC upgrade failed: %s: %s" % (
+                        type(error).__name__, error))
+                return
             if action == "logs":
                 end = self._changes.get("end")
                 begin = self._changes.get("begin")
@@ -2330,21 +3112,86 @@ class NetipThread(QThread):
                     "decode_param": self._read_list(camera, "Media.DecodeParam", 1042),
                 })
                 return
+            if action == "ipc_channels":
+                self.progress.emit("Loading IPC channels")
+                try:
+                    system = camera.get_system_info()
+                except Exception:
+                    system = {}
+                self.fetched.emit({
+                    "system": system,
+                    "remote_devices": camera.get_command(
+                        "NetWork.RemoteDeviceV3", 1042),
+                    "channel_titles": self._read_list(
+                        camera, "ChannelTitle", 1048),
+                    "chn_status": self._read_list(
+                        camera, "NetWork.ChnStatus", 1042),
+                })
+                return
             if action == "set_remote_devices":
                 changes = self._changes
-                results = {
-                    "RemoteDeviceV3": camera.set_command(
-                        "NetWork.RemoteDeviceV3", changes.get("channels") or [], 1040),
-                }
+                results = {}
+
+                def set_config(name, data, code):
+                    try:
+                        return camera.set_command(name, data, code)
+                    except Exception as error:
+                        return {"Ret": None, "Error": str(error)}
+
+                def set_config_retry(name, data, code):
+                    reply = set_config(name, data, code)
+                    ret = (reply.get("Ret")
+                           if isinstance(reply, dict) else None)
+                    if ret is None and not self._cancelled:
+                        if self._reconnect_camera(camera):
+                            reply = set_config(name, data, code)
+                    return reply
+
+                results["RemoteDeviceV3"] = set_config(
+                    "NetWork.RemoteDeviceV3",
+                    changes.get("channels") or [], 1040)
+                map_reply = results["RemoteDeviceV3"]
+                map_ret = (map_reply.get("Ret")
+                           if isinstance(map_reply, dict) else None)
+                if map_ret is None:
+                    # Many recorders restart the digital-channel manager
+                    # right after saving this key and drop the socket.
+                    if (self._cancelled
+                            or not self._reconnect_camera(camera)):
+                        self.applied.emit(results)
+                        return
+                    try:
+                        current = camera.get_command(
+                            "NetWork.RemoteDeviceV3", 1042)
+                    except Exception:
+                        current = None
+                    if (isinstance(current, list)
+                            and not self._channel_map_matches(
+                                changes.get("channels") or [], current)):
+                        results["RemoteDeviceV3"] = {
+                            "Ret": 108,
+                            "Error": "channel map did not persist",
+                        }
+                        results["Verify"] = current
+                        self.applied.emit(results)
+                        return
+                elif map_ret not in (100, 150, 515):
+                    self.applied.emit(results)
+                    return
                 if changes.get("titles") is not None:
-                    results["ChannelTitle"] = camera.set_command(
+                    results["ChannelTitle"] = set_config_retry(
                         "ChannelTitle", changes["titles"], 1046)
                 if changes.get("time_syn") is not None:
-                    results["NetWork.DigTimeSyn"] = camera.set_command(
+                    results["NetWork.DigTimeSyn"] = set_config_retry(
                         "NetWork.DigTimeSyn", changes["time_syn"], 1040)
                 if changes.get("decode_param") is not None:
-                    results["Media.DecodeParam"] = camera.set_command(
+                    results["Media.DecodeParam"] = set_config_retry(
                         "Media.DecodeParam", changes["decode_param"], 1040)
+                try:
+                    results["Verify"] = camera.get_command(
+                        "NetWork.RemoteDeviceV3", 1042)
+                except Exception as error:
+                    results["Verify"] = {"Ret": None, "Error": str(error)}
                 self.applied.emit(results)
                 return
             if action == "wifi_scan":
@@ -6758,6 +7605,7 @@ class DigitalChannelsDialog(QDialog):
         self._time_syn = []
         self._decode_param = []
         self._reload_pending = False
+        self._applied_config = None
         self._subnet = str(device.get("subnet") or "")
         self._gateway = str(device.get("gateway") or "")
         self._prov_queue = []
@@ -6953,6 +7801,15 @@ class DigitalChannelsDialog(QDialog):
         return "" if value is None else str(value)
 
     @staticmethod
+    def _title_text(value):
+        if isinstance(value, dict):
+            for key in ("String", "Name", "Title"):
+                if value.get(key) is not None:
+                    return str(value[key]).strip()
+            return ""
+        return "" if value is None else str(value).strip()
+
+    @staticmethod
     def _decoder(entry):
         decoder = entry.get("Decoder") if isinstance(entry, dict) else None
         if isinstance(decoder, dict):
@@ -6978,10 +7835,15 @@ class DigitalChannelsDialog(QDialog):
             cloud_id=self._cloud_id, rps=self._rps, changes=changes,
             port=self._port, parent=self, no_md5=self._no_md5)
         thread.fetched.connect(handler)
-        def applied(results, callback=handler):
+        def applied(results, callback=handler, action=action):
             callback(results)
-            self._check_reboot(results)
+            # Changing a remote IPC address/channel config makes the NVR
+            # reconnect that camera; it never needs an NVR reboot.
+            if action not in ("set_remote_devices", "dig_set_ip"):
+                self._check_reboot(results)
         thread.applied.connect(applied)
+        thread.progress.connect(
+            lambda text: self.provision_status.setText(str(text)))
         thread.failed.connect(on_failed or self._on_failed)
         thread.finished.connect(self._on_finished)
         self._thread = thread
@@ -7045,7 +7907,9 @@ class DigitalChannelsDialog(QDialog):
             return
         self._remote_entries = devices
         titles = payload.get("channel_titles")
-        self._titles = titles if isinstance(titles, list) else []
+        if not isinstance(titles, list):
+            titles = []
+        self._titles = [self._title_text(item) for item in titles]
         time_syn = payload.get("time_syn")
         self._time_syn = time_syn if isinstance(time_syn, list) else []
         decode_param = payload.get("decode_param")
@@ -7081,7 +7945,8 @@ class DigitalChannelsDialog(QDialog):
     def _fill_channel_row(self, row, entry, decoder, title=None, time_syn=None, delay=None):
         self._set_check_item(row, self.COL_ON, bool(entry.get("Enable")))
         self._set_text_item(row, self.COL_NAME, title or decoder.get("ConfName") or "CAM")
-        self._set_text_item(row, self.COL_IP, decoder.get("IPAddress"))
+        self._set_text_item(row, self.COL_IP,
+                            format_ipv4(decoder.get("IPAddress")))
         self._set_text_item(row, self.COL_PORT, decoder.get("Port"))
         self._set_check_item(row, self.COL_SYNC_RES, not bool(entry.get("SynchResolution")))
         self._set_combo_item(
@@ -7350,6 +8215,25 @@ class DigitalChannelsDialog(QDialog):
                     return row
         return None
 
+    def _update_channel_device_ip(self, device, address):
+        """Keep a channel row in sync after its camera address changes."""
+        row = self._channel_row_for_device(device)
+        if row is None:
+            return
+        self._set_text_item(row, self.COL_IP, address)
+        entry = (self._remote_entries[row]
+                 if row < len(self._remote_entries) else None)
+        if not isinstance(entry, dict):
+            return
+        raw = entry.get("Decoder")
+        if isinstance(raw, list):
+            for decoder in raw:
+                if isinstance(decoder, dict):
+                    decoder["IPAddress"] = address
+                    break
+        elif isinstance(raw, dict):
+            raw["IPAddress"] = address
+
     def _add_all_ipc(self):
         added_macs, added_addresses = self._channel_device_keys()
         for device in self._filtered_local_devices():
@@ -7469,7 +8353,7 @@ class DigitalChannelsDialog(QDialog):
     def _on_search_network_result(self, device, values, payload):
         reply = payload.get("OPDIGSetIP") if isinstance(payload, dict) else None
         ret = reply.get("Ret") if isinstance(reply, dict) else None
-        if ret != 100:
+        if ret not in (100, 150, 515):
             reason = self._error_text(ret)
             brush = (PROVISION_ACTIVE_BRUSH if self._is_timeout_failure(reason)
                      else PROVISION_FAILED_BRUSH)
@@ -7477,14 +8361,16 @@ class DigitalChannelsDialog(QDialog):
             self.provision_status.setText(
                 "Network change failed: %s" % reason)
             return
+        self._update_channel_device_ip(device, values["address"])
         device["HostIP"] = values["address"]
         device["Submask"] = values["submask"]
         device["GateWay"] = values["gateway"]
         self._refresh_local_table()
         self._set_search_row_brush(
             self._search_key(device), PROVISION_OK_BRUSH)
+        suffix = " (camera reconnecting)" if ret == 150 else ""
         self.provision_status.setText(
-            "Network settings applied: %s" % values["address"])
+            "Network settings applied: %s%s" % (values["address"], suffix))
 
     def _append_ipc_channel(self, device):
         table = self.channel_table
@@ -7519,6 +8405,12 @@ class DigitalChannelsDialog(QDialog):
         self._set_text_item(row, self.COL_USER, "admin")
         self._set_text_item(row, self.COL_PASSWORD, "")
         self._set_text_item(row, self.COL_CONFNAME, host)
+        while len(self._titles) <= row:
+            self._titles.append("")
+        while len(self._time_syn) <= row:
+            self._time_syn.append({})
+        while len(self._decode_param) <= row:
+            self._decode_param.append({})
         self._titles[row] = name
         self._time_syn[row] = "Local"
         self._decode_param[row] = self.DELAY_DEFAULT
@@ -7783,13 +8675,28 @@ class DigitalChannelsDialog(QDialog):
             # setdefault() would preserve the broken value on every re-apply.
             entry["SingleConnId"] = "0x00000001"
             entry.setdefault("TourIntv", 10)
-            ip = self._cell_text(row, self.COL_IP)
-            decoder = dict(self._decoder(base) or {})
-            if not ip and not decoder:
+            ip = format_ipv4(self._cell_text(row, self.COL_IP))
+            raw_decoder = base.get("Decoder") if isinstance(base, dict) else None
+            if isinstance(raw_decoder, list):
+                decoders = [dict(item) for item in raw_decoder
+                            if isinstance(item, dict)]
+            elif isinstance(raw_decoder, dict):
+                decoders = [dict(raw_decoder)]
+            else:
+                decoders = []
+            if not ip:
+                # Never persist an enabled decoder with an empty address.
                 entry["Decoder"] = None
             else:
+                decoder = decoders[0] if decoders else {}
                 protocol = self._combo_text(row, self.COL_PROTOCOL)
                 decoder["ConfName"] = self._cell_text(row, self.COL_CONFNAME)
+                if ip != format_ipv4(decoder.get("IPAddress")):
+                    # The saved MAC/SN belong to the old camera.  Clear
+                    # them so the NVR rediscovers the new device instead
+                    # of rejecting a mismatched identity.
+                    decoder["MacAddr"] = ""
+                    decoder["SerialNo"] = ""
                 decoder["IPAddress"] = ip
                 decoder["Port"] = self._to_int(
                     self._cell_text(row, self.COL_PORT), 34567)
@@ -7810,7 +8717,11 @@ class DigitalChannelsDialog(QDialog):
                 decoder.setdefault("StreamType", "MAIN")
                 decoder.setdefault("SubRtspUrl", "")
                 decoder.setdefault("TransModel", 0)
-                entry["Decoder"] = [decoder]
+                if decoders:
+                    decoders[0] = decoder
+                else:
+                    decoders = [decoder]
+                entry["Decoder"] = decoders
             config.append(entry)
         time_syn = self._merge_row_entries(
             self._time_syn, time_syn_by_row, "TimeSyn", rows)
@@ -7994,7 +8905,7 @@ class DigitalChannelsDialog(QDialog):
     def _on_provision_reply(self, job, payload):
         reply = payload.get("OPDIGSetIP") if isinstance(payload, dict) else None
         ret = reply.get("Ret") if isinstance(reply, dict) else None
-        if ret != 100:
+        if ret not in (100, 150, 515):
             reason = self._error_text(ret)
             if self._is_auth_failure(reason):
                 self._provision_failed(job, reason)
@@ -8005,6 +8916,7 @@ class DigitalChannelsDialog(QDialog):
         device = job["device"]
         search_key = job["search_key"]
         if isinstance(device, dict):
+            self._update_channel_device_ip(device, job["ip"])
             device["HostIP"] = job["ip"]
             new_key = self._search_key(device)
             if search_key and new_key != search_key:
@@ -8044,21 +8956,118 @@ class DigitalChannelsDialog(QDialog):
                            "timed out" if timeout else "failed", reason))
 
     def _apply_channels(self):
+        config = self._channel_config()
+        problems = self._validate_channels(config)
+        if problems:
+            QMessageBox.warning(
+                self, "Digital channels",
+                "Fix these channels before applying:\n\n"
+                + "\n".join(problems[:12])
+                + ("\n..." if len(problems) > 12 else ""))
+            return
+        self._applied_config = config
+        self._reload_pending = True
         self._start(
-            "set_remote_devices", self._on_applied, changes=self._channel_config())
+            "set_remote_devices", self._on_applied, changes=config)
+
+    def _validate_channels(self, config):
+        problems = []
+        for index, entry in enumerate(config.get("channels") or []):
+            label = "Channel %d" % (index + 1)
+            if not isinstance(entry, dict):
+                problems.append("%s: invalid entry" % label)
+                continue
+            decoder = self._decoder(entry)
+            enabled = bool(entry.get("Enable"))
+            ip = ""
+            if isinstance(decoder, dict):
+                ip = str(decoder.get("IPAddress") or "").strip()
+            if enabled and not isinstance(decoder, dict):
+                problems.append("%s: enabled without a camera" % label)
+                continue
+            if ip:
+                try:
+                    ipaddress.IPv4Address(ip)
+                except (ipaddress.AddressValueError, ValueError):
+                    problems.append("%s: invalid IP '%s'" % (label, ip))
+            elif enabled:
+                problems.append("%s: enabled without an IP" % label)
+            if enabled and isinstance(decoder, dict):
+                try:
+                    port = int(decoder.get("Port"))
+                except (TypeError, ValueError):
+                    port = 0
+                if not 0 < port < 65536:
+                    problems.append("%s: invalid port '%s'" % (
+                        label, decoder.get("Port")))
+        return problems
+
+    @classmethod
+    def _verify_applied(cls, config, actual):
+        if not isinstance(config, dict) or not isinstance(actual, list):
+            return []
+        expected = config.get("channels") or []
+        problems = []
+        if len(actual) < len(expected):
+            problems.append("NVR returned %d of %d channels" % (
+                len(actual), len(expected)))
+        for index, entry in enumerate(expected):
+            if index >= len(actual) or not isinstance(entry, dict):
+                continue
+            got = actual[index] if isinstance(actual[index], dict) else {}
+            label = "Channel %d" % (index + 1)
+            if bool(entry.get("Enable")) != bool(got.get("Enable")):
+                problems.append("%s: Enable did not persist" % label)
+                continue
+            if not entry.get("Enable"):
+                continue
+            want = cls._decoder(entry) or {}
+            have = cls._decoder(got) or {}
+            for key in ("IPAddress", "Port", "Channel"):
+                if want.get(key) != have.get(key):
+                    problems.append(
+                        "%s: %s is %r, expected %r" % (
+                            label, key, have.get(key), want.get(key)))
+                    break
+        return problems
 
     def _on_applied(self, payload):
+        results = dict(payload) if isinstance(payload, dict) else {}
+        verify = results.pop("Verify", None)
         failures = []
-        for name, reply in payload.items():
+        ambiguous = False
+        for name, reply in results.items():
             ret = reply.get("Ret") if isinstance(reply, dict) else None
-            if ret != 100:
-                failures.append("%s Ret=%s (%s)" % (
-                    name, ret, RESULT_CODES.get(ret, "unknown")))
-        if failures:
-            QMessageBox.warning(self, "Digital channels",
-                                "Apply failed: " + ", ".join(failures))
-            return
+            if ret in (100, 150, 515):
+                continue
+            if name == "RemoteDeviceV3" and ret is None:
+                ambiguous = True
+                continue
+            failures.append("%s Ret=%s (%s)" % (
+                name, ret, RESULT_CODES.get(ret, "unknown")))
+        config = getattr(self, "_applied_config", None)
+        self._applied_config = None
+        mismatches = self._verify_applied(config, verify)
         self._reload_pending = True
+        messages = []
+        if failures:
+            messages.append("Apply failed: " + ", ".join(failures))
+        if mismatches:
+            messages.append(
+                "The NVR did not keep all channel changes:\n"
+                + "\n".join(mismatches[:12])
+                + ("\n..." if len(mismatches) > 12 else ""))
+        if messages:
+            QMessageBox.warning(self, "Digital channels",
+                                "\n\n".join(messages))
+            return
+        if ambiguous:
+            if isinstance(verify, list):
+                self.provision_status.setText(
+                    "Applied; the NVR restarted its channel manager.")
+            else:
+                self.provision_status.setText(
+                    "Sent, but the NVR disconnected before confirming.")
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -8081,6 +9090,1168 @@ class DigitalChannelsDialog(QDialog):
         thread = self._thread
         self._thread = None
         if thread is not None:
+            thread.wait(10000)
+            thread.deleteLater()
+        super().closeEvent(event)
+
+
+class IpcUpgradeDialog(QDialog):
+    """Read firmware versions and upgrade IPCs through the connected NVR.
+
+    The camera is always reached through the NVR (NETIP forwarding); this
+    dialog never opens a direct connection to an IPC behind the recorder.
+    """
+
+    COLUMNS = ("", "Ch", "Name", "IP", "Cloud ID", "Version",
+               "Build date", "Cloud", "Status")
+    COL_CHECK = 0
+    COL_CH = 1
+    COL_NAME = 2
+    COL_IP = 3
+    COL_CLOUD_ID = 4
+    COL_VERSION = 5
+    COL_BUILD = 6
+    COL_CLOUD = 7
+    COL_STATUS = 8
+    WIDTHS = (30, 40, 140, 115, 160, 170, 140, 180)
+    OK_CODES = (0, 100, 515)
+    UPGRADE_STATES = {
+        1: "Downloading",
+        2: "Sending file",
+        3: "File sent",
+        4: "Upgrading",
+        5: "Upgrade complete",
+        6: "Complete",
+        7: "Verifying",
+        8: "Verify complete",
+    }
+
+    @classmethod
+    def _state_text(cls, state):
+        if state is None:
+            return ""
+        try:
+            number = int(state)
+        except (TypeError, ValueError):
+            return str(state)
+        return tr(cls.UPGRADE_STATES.get(number, str(number)))
+
+    @classmethod
+    def _terminal_state(cls, state):
+        if state is None:
+            return False
+        try:
+            number = int(state)
+        except (TypeError, ValueError):
+            text = str(state).lower()
+            return any(word in text for word in (
+                "complete", "success", "done", "finish"))
+        return number in (5, 6, 8) or number > 8
+
+    def __init__(self, device, username, password, parent=None):
+        super().__init__(parent)
+        self._device = dict(device)
+        self._address = device.get("ip") or ""
+        self._cloud_id = device.get("cloud_id") or ""
+        self._rps = bool(device.get("rps", True))
+        self._no_md5 = bool(device.get("no_md5"))
+        self._port = int(device.get("tcp_port") or 34567)
+        self._username = username
+        self._password = password
+        self._thread = None
+        self._queue = []
+        self._channels = []
+        self._cloud = {}
+        self._local_info = {}
+        self._stage_progress = {}
+        self._first_digital = 0
+        self._active_channel = None
+        self._closing = False
+        self._updating_checks = False
+
+        self.setWindowTitle(tr("IPC upgrade — %s") % (
+            self._cloud_id or self._address))
+        self.resize(1020, 600)
+
+        self.table = QTableWidget(0, len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels(
+            [tr(column) for column in self.COLUMNS])
+        self.table.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(
+            QTableWidget.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        header = self.table.horizontalHeader()
+        for column, width in enumerate(self.WIDTHS):
+            header.resizeSection(column, width)
+        header.setStretchLastSection(True)
+        self.table.itemChanged.connect(self._on_item_changed)
+        self.table.itemSelectionChanged.connect(self._update_buttons)
+        self.table.doubleClicked.connect(self._on_double_click)
+
+        self.select_all_check = QCheckBox(tr("Select all"))
+        self.select_all_check.setTristate(True)
+        self.select_all_check.stateChanged.connect(self._toggle_all_checks)
+
+        self.refresh_button = QPushButton(tr("Refresh versions"))
+        self.refresh_button.setToolTip(
+            tr("Read the firmware version and build date of every IPC "
+               "through the NVR."))
+        self.refresh_button.clicked.connect(self._refresh_versions)
+        self.check_button = QPushButton(tr("Check marked"))
+        self.check_button.setToolTip(
+            tr("Ask the NVR to check its cloud service for a newer "
+               "firmware for all marked IPCs."))
+        self.check_button.clicked.connect(self._check_marked)
+        self.check_all_button = QPushButton(tr("Check all"))
+        self.check_all_button.clicked.connect(self._check_all)
+        self.cloud_button = QPushButton(tr("Cloud upgrade"))
+        self.cloud_button.setToolTip(
+            tr("Start the cloud upgrade for all marked IPCs with an "
+               "available update."))
+        self.cloud_button.clicked.connect(self._cloud_upgrade)
+        self.local_button = QPushButton(tr("Local upgrade..."))
+        self.local_button.setToolTip(
+            tr("Send a firmware file to all marked IPCs through the NVR."))
+        self.local_button.clicked.connect(self._local_upgrade)
+        self.close_button = QPushButton(tr("Close"))
+        self.close_button.clicked.connect(self.close)
+
+        top = QHBoxLayout()
+        top.addWidget(self.select_all_check)
+        top.addWidget(self.refresh_button)
+        top.addWidget(self.check_button)
+        top.addWidget(self.check_all_button)
+        top.addWidget(self.cloud_button)
+        top.addWidget(self.local_button)
+        top.addStretch(1)
+        top.addWidget(self.close_button)
+
+        hint = QLabel(tr(
+            "Versions and firmware are forwarded by the NVR. "
+            "Cameras behind the recorder are not contacted directly."))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: palette(mid);")
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        self.status = QLabel(tr("Loading channels..."))
+        self.status.setWordWrap(True)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(top)
+        layout.addWidget(hint)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(self.progress)
+        layout.addWidget(self.status)
+
+        self._update_buttons()
+        self._start("ipc_channels", self._on_channels)
+
+    @staticmethod
+    def _decoder(entry):
+        decoder = entry.get("Decoder") if isinstance(entry, dict) else None
+        if isinstance(decoder, dict):
+            return decoder
+        if (isinstance(decoder, list) and decoder
+                and isinstance(decoder[0], dict)):
+            return decoder[0]
+        return None
+
+    @classmethod
+    def _cloud_has_update(cls, value):
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError):
+                return bool(value.strip())
+            value = parsed
+        if isinstance(value, dict):
+            for key in ("FileName", "Date", "Version", "UpgradeVersion",
+                        "ChangeLog", "Modules"):
+                if value.get(key):
+                    return True
+            for key, child in value.items():
+                if key in ("Ret", "SessionID", "Name", "FileSize",
+                           "FileLevel", "DevID", "UUID"):
+                    continue
+                if cls._cloud_has_update(child):
+                    return True
+        elif isinstance(value, list):
+            return any(cls._cloud_has_update(child) for child in value)
+        return False
+
+    @classmethod
+    def _fields(cls, value, version_keys, build_keys):
+        version = ""
+        build = ""
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return cls._fields(parsed, version_keys, build_keys)
+        if isinstance(value, dict):
+            for key in version_keys:
+                candidate = value.get(key)
+                if (candidate is not None
+                        and str(candidate).strip()):
+                    version = str(candidate).strip()
+                    break
+            for key in build_keys:
+                candidate = value.get(key)
+                if (candidate is not None
+                        and str(candidate).strip()):
+                    build = str(candidate).strip()
+                    break
+            if not version or not build:
+                for key, child in value.items():
+                    if key in ("Ret", "SessionID", "Name"):
+                        continue
+                    child_version, child_build = cls._fields(
+                        child, version_keys, build_keys)
+                    version = version or child_version
+                    build = build or child_build
+                    if version and build:
+                        break
+        elif isinstance(value, list):
+            for child in value:
+                child_version, child_build = cls._fields(
+                    child, version_keys, build_keys)
+                version = version or child_version
+                build = build or child_build
+                if version and build:
+                    break
+        return version, build
+
+    @classmethod
+    def _local_fields(cls, reply):
+        version, build = cls._fields(
+            reply,
+            ("SoftWareVersion", "SoftwareVersion", "FirmwareVersion",
+             "Version"),
+            ("BuildTime", "BuildDate", "Date"))
+        return version, normalize_build_time(build) or build
+
+    @classmethod
+    def _cloud_object(cls, result):
+        reply = result.get("reply") if isinstance(result, dict) else None
+        if not isinstance(reply, dict):
+            return None
+        value = (reply.get("OPVersionRep")
+                 or reply.get("OPVersionList"))
+        return value or reply
+
+    def _cloud_same_as_local(self, channel, value):
+        try:
+            key = int(channel)
+        except (TypeError, ValueError):
+            key = channel
+        local_version, local_build = self._local_info.get(
+            key, ("", ""))
+        if not local_version and not local_build:
+            return False
+        version, build = self._fields(
+            value,
+            ("UpgradeVersion", "Version", "FileName", "SoftWareVersion"),
+            ("Date", "BuildTime", "BuildDate", "ReleaseDate"))
+        if build and local_build:
+            try:
+                cloud_time = datetime.strptime(
+                    normalize_build_time(build), "%Y-%m-%d %H:%M:%S")
+                local_time = datetime.strptime(
+                    normalize_build_time(local_build), "%Y-%m-%d %H:%M:%S")
+                if cloud_time <= local_time:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        if version and local_version:
+            cloud_text = version.strip().lower()
+            local_text = local_version.strip().lower()
+            if cloud_text == local_text:
+                return True
+            if local_text and (
+                    local_text in cloud_text
+                    or cloud_text in local_text):
+                return True
+        return False
+
+    @classmethod
+    def _cloud_fields(cls, value):
+        version, build = cls._fields(
+            value,
+            ("FileName", "UpgradeVersion", "Version", "SoftWareVersion"),
+            ("Date", "BuildTime", "BuildDate", "ReleaseDate"))
+        parts = []
+        if version:
+            parts.append(version)
+        if build:
+            parts.append(normalize_build_time(build) or build)
+        if parts:
+            return " / ".join(parts)
+        text = json.dumps(value, ensure_ascii=False)
+        return text[:80] + ("..." if len(text) > 80 else "")
+
+    @staticmethod
+    def _size_text(value):
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return ""
+        for unit in ("B", "KB", "MB", "GB"):
+            if value < 1024 or unit == "GB":
+                if unit == "B":
+                    return "%d %s" % (value, unit)
+                return "%.1f %s" % (value, unit)
+            value /= 1024.0
+        return ""
+
+    @staticmethod
+    def _error_text(ret):
+        if ret is None:
+            return tr("No reply")
+        return "%s (Ret=%s)" % (RESULT_CODES.get(ret, tr("error")), ret)
+
+    def _row_for_channel(self, channel):
+        try:
+            channel = int(channel)
+        except (TypeError, ValueError):
+            return None
+        for row, item in enumerate(self._channels):
+            if item.get("channel") == channel:
+                return row
+        return None
+
+    def _row_for_progress(self, channel):
+        try:
+            number = int(channel)
+        except (TypeError, ValueError):
+            return None
+        row = self._row_for_channel(self._first_digital + number)
+        if row is not None:
+            return row
+        return self._row_for_channel(number)
+
+    def _set_cell(self, row, column, text, color=None):
+        if row is None or not (0 <= row < self.table.rowCount()):
+            return
+        item = self.table.item(row, column)
+        if item is None:
+            item = QTableWidgetItem()
+            self.table.setItem(row, column, item)
+        item.setText("" if text is None else str(text))
+        if color:
+            item.setForeground(QBrush(QColor(color)))
+
+    def _set_tooltip(self, row, column, value):
+        if row is None or not (0 <= row < self.table.rowCount()):
+            return
+        item = self.table.item(row, column)
+        if item is None:
+            return
+        if isinstance(value, (dict, list)):
+            text = json.dumps(value, indent=2, ensure_ascii=False)
+        else:
+            text = str(value or "")
+        item.setToolTip(text)
+
+    def _start(self, action, handler, changes=None, on_failed=None,
+               active_channel=None):
+        if self._thread is not None:
+            self._queue.append(
+                (action, handler, changes, on_failed, active_channel))
+            return
+        self._active_channel = active_channel
+        if active_channel is not None:
+            row = self._row_for_channel(active_channel)
+            label = (tr("Cloud upgrade...")
+                     if action == "ipc_cloud_upgrade"
+                     else tr("Uploading..."))
+            self._set_cell(row, self.COL_STATUS, label, "#EF6C00")
+        thread = NetipThread(
+            action, self._address, self._username, self._password,
+            cloud_id=self._cloud_id, rps=self._rps, changes=changes,
+            port=self._port, parent=self, no_md5=self._no_md5)
+        thread.fetched.connect(handler)
+        thread.applied.connect(handler)
+        thread.progress.connect(self._on_progress)
+        thread.ipc_progress.connect(self._on_ipc_progress)
+        thread.failed.connect(on_failed or self._on_failed)
+        thread.finished.connect(self._on_finished)
+        self._thread = thread
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(True)
+        self._update_buttons()
+        thread.start()
+
+    def _on_finished(self):
+        thread = self._thread
+        self._thread = None
+        if thread is not None:
+            thread.deleteLater()
+        if self._queue:
+            (action, handler, changes, on_failed,
+             active_channel) = self._queue.pop(0)
+            self._start(action, handler, changes, on_failed,
+                        active_channel)
+            return
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        self._update_buttons()
+
+    def _checked_channels(self):
+        if self._updating_checks:
+            return []
+        checked = []
+        for row, channel in enumerate(self._channels):
+            if row >= self.table.rowCount():
+                break
+            item = self.table.item(row, self.COL_CHECK)
+            if (item is not None
+                    and item.checkState() == Qt.CheckState.Checked):
+                checked.append(channel)
+        return checked
+
+    def _marked_connected_channels(self):
+        return [channel for channel in self._checked_channels()
+                if channel.get("enabled")]
+
+    def _on_item_changed(self, item):
+        if item is None or item.column() != self.COL_CHECK:
+            return
+        if self._updating_checks:
+            return
+        self._update_select_all_state()
+        self._update_buttons()
+
+    def _on_double_click(self, index):
+        if self._thread is not None:
+            return
+        if (index.isValid()
+                and 0 <= index.row() < len(self._channels)
+                and self._channels[index.row()]["enabled"]):
+            item = self.table.item(index.row(), self.COL_CHECK)
+            if item is not None:
+                item.setCheckState(Qt.CheckState.Checked)
+        self._check_marked()
+
+    def _toggle_all_checks(self, state):
+        if self._updating_checks:
+            return
+        checked = int(state) != 0
+        self._set_all_checks(checked)
+
+    def _set_all_checks(self, checked):
+        self._updating_checks = True
+        state = (Qt.CheckState.Checked if checked
+                 else Qt.CheckState.Unchecked)
+        try:
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, self.COL_CHECK)
+                if item is not None:
+                    item.setCheckState(state)
+        finally:
+            self._updating_checks = False
+        self._update_select_all_state()
+        self._update_buttons()
+
+    def _update_select_all_state(self):
+        if self._updating_checks:
+            return
+        total = len(self._channels)
+        checked = len(self._checked_channels())
+        self._updating_checks = True
+        try:
+            if total and checked == total:
+                state = Qt.CheckState.Checked
+            elif checked:
+                state = Qt.CheckState.PartiallyChecked
+            else:
+                state = Qt.CheckState.Unchecked
+            self.select_all_check.setCheckState(state)
+        finally:
+            self._updating_checks = False
+
+    def _update_buttons(self):
+        busy = self._thread is not None
+        checked = self._checked_channels()
+        connected = [channel for channel in checked
+                     if channel.get("enabled")]
+        cloud_ready = any(
+            self._cloud.get(channel["channel"])
+            and self._cloud_has_update(
+                self._cloud_object(self._cloud[channel["channel"]]))
+            and not self._cloud_same_as_local(
+                channel["channel"],
+                self._cloud_object(self._cloud[channel["channel"]]))
+            for channel in connected)
+        self.refresh_button.setEnabled(
+            not busy and bool(self._channels))
+        self.check_button.setEnabled(not busy and bool(connected))
+        self.check_all_button.setEnabled(
+            not busy and bool(self._channels))
+        self.cloud_button.setEnabled(not busy and cloud_ready)
+        self.local_button.setEnabled(not busy and bool(connected))
+        self.select_all_check.setEnabled(bool(self._channels))
+        self.close_button.setEnabled(True)
+
+    def _on_progress(self, text):
+        self.status.setText(text)
+        match = re.search(r"(\d+(?:\.\d+)?)\s*%", str(text or ""))
+        if match:
+            self.progress.setRange(0, 100)
+            self.progress.setVisible(True)
+            try:
+                self.progress.setValue(int(float(match.group(1))))
+            except ValueError:
+                pass
+
+    @staticmethod
+    def _percent(value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return max(0, min(100, int(round(number))))
+
+    def _on_ipc_progress(self, payload):
+        if not isinstance(payload, dict):
+            return
+        channel = payload.get("channel")
+        active = self._active_channel
+        if active is not None:
+            index = active - self._first_digital
+            accepted = {
+                active, index, active + 1, index + 1,
+            }
+            if 0 <= active < 31:
+                accepted.add(1 << active)
+            if 0 <= index < 31:
+                accepted.add(1 << index)
+            try:
+                payload_channel = int(channel)
+            except (TypeError, ValueError):
+                payload_channel = None
+            if (payload_channel is not None
+                    and payload_channel not in accepted):
+                # A dedicated upgrade connection carries only this
+                # channel's events; the NVR may number it as a digital
+                # index, 1-based channel or bitmask, so keep it on the
+                # active row instead of dropping the progress.
+                channel = active
+        row = None
+        if active is not None:
+            row = self._row_for_channel(active)
+        if row is None:
+            row = self._row_for_progress(channel)
+        if row is None:
+            return
+        if payload.get("stage") == "started":
+            self._set_cell(row, self.COL_STATUS,
+                           tr("Cloud upgrade..."), "#EF6C00")
+            self.status.setText(tr(
+                "Waiting for the NVR to report upgrade progress..."))
+            return
+        if payload.get("stage") == "waiting":
+            self._set_cell(row, self.COL_STATUS,
+                           tr("Waiting for NVR..."), "#EF6C00")
+            self.status.setText(tr(
+                "Waiting for the NVR to report upgrade progress..."))
+            return
+        download = self._percent(payload.get("download"))
+        upgrade = self._percent(payload.get("upgrade"))
+        process = self._percent(payload.get("process"))
+        ret = payload.get("ret")
+        state = payload.get("state")
+        msgid = payload.get("msgid")
+        ret_progress = None
+        if ret is not None:
+            try:
+                raw_ret = float(ret)
+            except (TypeError, ValueError):
+                raw_ret = None
+            if (raw_ret is not None
+                    and 0 < raw_ret <= 100):
+                ret_progress = int(round(raw_ret))
+        if (msgid != 2258 and process is None and download is None
+                and upgrade is None and ret_progress is not None):
+            process = ret_progress
+        is_progress = (
+            msgid in (2256, 2257)
+            or (msgid != 2258
+                and any(value is not None
+                        for value in (download, upgrade, process))))
+        if (ret is not None and ret not in (0, 100, 515)
+                and not is_progress):
+            self._set_cell(row, self.COL_STATUS,
+                           self._error_text(ret), "#C62828")
+            self.status.setText(
+                tr("Cloud upgrade failed: %s") % self._error_text(ret))
+            return
+        channel_key = None
+        name = ""
+        if 0 <= row < len(self._channels):
+            channel_key = self._channels[row].get("channel")
+            name = self._channels[row].get("name") or ""
+        if channel_key is None:
+            return
+        stages = self._stage_progress.setdefault(
+            channel_key, {"download": None, "upgrade": None})
+        if msgid == 2256:
+            stage_value = (download if download is not None
+                           else ret_progress if ret_progress is not None
+                           else process)
+            if stage_value is not None:
+                stages["download"] = stage_value
+        elif msgid == 2257:
+            stage_value = (upgrade if upgrade is not None
+                           else ret_progress if ret_progress is not None
+                           else process)
+            if stage_value is not None:
+                stages["upgrade"] = stage_value
+        else:
+            if upgrade is not None:
+                stages["upgrade"] = upgrade
+            elif download is not None:
+                stages["download"] = download
+        parts = []
+        if stages.get("download") is not None:
+            parts.append(tr("Download: %d%%") % stages["download"])
+        if stages.get("upgrade") is not None:
+            parts.append(tr("Upgrade: %d%%") % stages["upgrade"])
+        if parts:
+            text = "  ".join(parts)
+        elif process is not None:
+            text = tr("Progress %d%%") % process
+        elif state is not None:
+            text = tr("State: %s") % self._state_text(state)
+        else:
+            return
+        if stages.get("upgrade") is not None:
+            percent = 50 + stages["upgrade"] // 2
+        elif stages.get("download") is not None:
+            percent = stages["download"] // 2
+        elif process is not None:
+            percent = process
+        else:
+            percent = None
+        self._set_cell(row, self.COL_STATUS, text, "#EF6C00")
+        self.status.setText(
+            ("%s: %s" % (name, text)) if name else text)
+        if percent is not None:
+            self.progress.setRange(0, 100)
+            self.progress.setVisible(True)
+            self.progress.setValue(percent)
+
+    def _on_failed(self, text):
+        self.status.setText(text)
+        channel = self._active_channel
+        self._active_channel = None
+        if channel is not None:
+            row = self._row_for_channel(channel)
+            self._set_cell(row, self.COL_STATUS, str(text), "#C62828")
+            for pending in self._queue:
+                pending_channel = pending[4]
+                if pending_channel is None:
+                    continue
+                pending_row = self._row_for_channel(pending_channel)
+                self._set_cell(pending_row, self.COL_STATUS,
+                               tr("Cancelled"), "#C62828")
+            self._queue.clear()
+        if self.isVisible() and not self._closing:
+            QMessageBox.warning(self, tr("IPC upgrade"), text)
+
+    def _on_channels(self, payload):
+        devices = payload.get("remote_devices") if isinstance(payload, dict) else None
+        if not isinstance(devices, list):
+            self.status.setText(
+                tr("Unexpected reply for NetWork.RemoteDeviceV3."))
+            return
+        titles = payload.get("channel_titles") or []
+        if not isinstance(titles, list):
+            titles = []
+        statuses = payload.get("chn_status") or []
+        if not isinstance(statuses, list):
+            statuses = []
+        system = payload.get("system")
+        if not isinstance(system, dict):
+            system = {}
+        try:
+            video_in = int(str(system.get("VideoInChannel") or 0), 0)
+        except (TypeError, ValueError):
+            video_in = 0
+        try:
+            dig_count = int(str(system.get("DigChannel") or 0), 0)
+        except (TypeError, ValueError):
+            dig_count = 0
+        title_count = len(titles)
+        status_count = len(statuses) if isinstance(statuses, list) else 0
+        remote_count = len(devices)
+        count = status_count or remote_count
+        # Digital channels follow the analog inputs.  This mirrors the
+        # XMEye IPC update page and keeps hybrid DVR channel numbers right.
+        if video_in > 0 and title_count > video_in:
+            first_digital = video_in
+        elif dig_count > 0 and title_count >= dig_count:
+            first_digital = title_count - dig_count
+        elif count >= title_count:
+            first_digital = 0
+        else:
+            first_digital = title_count - count
+        first_digital = max(0, first_digital)
+        self._first_digital = first_digital
+        digital_slots = min(dig_count, count) if dig_count > 0 else count
+        if digital_slots <= 0:
+            digital_slots = count
+        self._channels = []
+        self._cloud.clear()
+        self._local_info.clear()
+        self._stage_progress.clear()
+        table = self.table
+        self._updating_checks = True
+        table.setUpdatesEnabled(False)
+        for index in range(digital_slots):
+            remote = devices[index] if index < remote_count else {}
+            if not isinstance(remote, dict):
+                remote = {}
+            status = statuses[index] if index < status_count else {}
+            if not isinstance(status, dict):
+                status = {}
+            decoder = self._decoder(remote) or {}
+            channel = first_digital + index
+            configured = bool(remote.get("Enable")) or bool(decoder)
+            if not configured:
+                continue
+            state = str(status.get("Status") or "").strip()
+            connected = state.lower() == "connected"
+            if not status_count:
+                connected = bool(remote.get("Enable"))
+            name = str(
+                status.get("ChnName")
+                or (titles[channel] if 0 <= channel < len(titles) else "")
+                or decoder.get("ConfName")
+                or "Channel %d" % (channel + 1)).strip()
+            address = format_ipv4(decoder.get("IPAddress")) or ""
+            cloud_id = ""
+            for key in ("CloudID", "CloudId", "P2PID", "P2PId",
+                        "UUID", "CloudCode", "SerialNo",
+                        "SerialNumber", "SN", "CloudIDStr"):
+                value = decoder.get(key)
+                if value:
+                    cloud_id = str(value).strip()
+                    break
+            self._channels.append({
+                "channel": channel,
+                "name": name,
+                "ip": address,
+                "cloud_id": cloud_id,
+                "enabled": connected,
+                "status": state,
+            })
+        table.setRowCount(len(self._channels))
+        for row, channel in enumerate(self._channels):
+            if channel["enabled"]:
+                state_text = tr("Waiting")
+            elif channel["status"]:
+                state_text = tr(channel["status"])
+            else:
+                state_text = tr("Disconnected")
+            check = QTableWidgetItem()
+            check.setFlags(
+                Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable)
+            check.setCheckState(
+                Qt.CheckState.Checked if channel["enabled"]
+                else Qt.CheckState.Unchecked)
+            table.setItem(row, self.COL_CHECK, check)
+            values = (
+                str(channel["channel"] + 1),
+                channel["name"],
+                channel["ip"],
+                channel.get("cloud_id") or "",
+                "",
+                "",
+                "",
+                state_text,
+            )
+            for column, value in enumerate(values, start=self.COL_CH):
+                item = QTableWidgetItem(value)
+                if not channel["enabled"]:
+                    item.setForeground(QBrush(QColor("#9E9E9E")))
+                if column == self.COL_CLOUD_ID and value:
+                    item.setToolTip(str(value))
+                table.setItem(row, column, item)
+        table.setUpdatesEnabled(True)
+        self._updating_checks = False
+        if self._channels:
+            table.selectRow(0)
+        self._update_select_all_state()
+        channels = [item["channel"] for item in self._channels
+                    if item["enabled"]]
+        if channels:
+            self._queue.append((
+                "ipc_versions", self._on_versions,
+                {"channels": channels}, None, None))
+        elif self._channels:
+            self.status.setText(tr("No connected IPC channels."))
+        else:
+            self.status.setText(tr("No IPC channels found."))
+        self._update_buttons()
+
+    def _on_versions(self, payload):
+        results = (payload.get("ipc_versions")
+                   if isinstance(payload, dict) else None)
+        if not isinstance(results, dict):
+            self.status.setText(tr("Unexpected reply for IPC versions."))
+            return
+        found = 0
+        for channel, reply in results.items():
+            row = self._row_for_channel(channel)
+            if row is None:
+                continue
+            version, build = self._local_fields(reply)
+            try:
+                key = int(channel)
+            except (TypeError, ValueError):
+                key = channel
+            self._local_info[key] = (version, build)
+            ret = reply.get("Ret") if isinstance(reply, dict) else None
+            if version or build:
+                self._set_cell(row, self.COL_VERSION, version or "—")
+                self._set_cell(row, self.COL_BUILD, build or "—")
+                self._set_cell(row, self.COL_STATUS, tr("Ready"),
+                               "#2E7D32")
+                self._set_tooltip(row, self.COL_VERSION, reply)
+                found += 1
+            elif ret == 100:
+                self._set_cell(row, self.COL_STATUS,
+                               tr("No version info"), "#EF6C00")
+            else:
+                self._set_cell(row, self.COL_STATUS,
+                               self._error_text(ret), "#C62828")
+        self.status.setText(tr("Versions read for %d channel(s).") % found)
+
+    def _refresh_versions(self):
+        channels = [item["channel"] for item in self._channels
+                    if item["enabled"]]
+        if channels:
+            self._start("ipc_versions", self._on_versions,
+                        changes={"channels": channels})
+        elif self._channels:
+            self.status.setText(tr("No connected IPC channels."))
+
+    def _check_marked(self):
+        channels = [channel["channel"]
+                    for channel in self._marked_connected_channels()]
+        if not channels:
+            self.status.setText(tr("Mark at least one connected IPC channel."))
+            return
+        self._start("ipc_cloud_check", self._on_cloud,
+                    changes={"channels": channels})
+
+    def _check_all(self):
+        self._set_all_checks(True)
+        channels = [item["channel"] for item in self._channels
+                    if item["enabled"]]
+        if channels:
+            self._start("ipc_cloud_check", self._on_cloud,
+                        changes={"channels": channels})
+        elif self._channels:
+            self.status.setText(tr("No connected IPC channels."))
+
+    def _on_cloud(self, payload):
+        results = payload.get("ipc_cloud") if isinstance(payload, dict) else None
+        if not isinstance(results, dict):
+            self.status.setText(tr("Unexpected reply for the cloud check."))
+            return
+        available = 0
+        for channel, result in results.items():
+            row = self._row_for_channel(channel)
+            if row is None:
+                continue
+            try:
+                key = int(channel)
+            except (TypeError, ValueError):
+                key = channel
+            reply = result.get("reply") if isinstance(result, dict) else None
+            ret = reply.get("Ret") if isinstance(reply, dict) else None
+            if ret is not None:
+                try:
+                    ret = int(ret)
+                except (TypeError, ValueError):
+                    pass
+            value = self._cloud_object(result)
+            if ret == 0:
+                ret = 100
+            if isinstance(ret, int) and 0 <= ret < 100:
+                self._set_cell(row, self.COL_CLOUD,
+                               tr("In progress %d%%") % ret, "#EF6C00")
+                self._cloud.pop(key, None)
+                continue
+            if ret == 0x206 and not self._cloud_has_update(value):
+                self._set_cell(row, self.COL_CLOUD,
+                               tr("Latest firmware"), "#2E7D32")
+                self._cloud[key] = result
+                continue
+            if ret != 100:
+                self._set_cell(row, self.COL_CLOUD,
+                               self._error_text(ret), "#C62828")
+                self._cloud.pop(key, None)
+                continue
+            if (not self._cloud_has_update(value)
+                    or self._cloud_same_as_local(channel, value)):
+                self._set_cell(row, self.COL_CLOUD,
+                               tr("Latest firmware"), "#2E7D32")
+                self._cloud[key] = result
+                continue
+            self._set_cell(row, self.COL_CLOUD,
+                           self._cloud_fields(value), "#EF6C00")
+            self._set_tooltip(row, self.COL_CLOUD, value)
+            self._cloud[key] = result
+            available += 1
+        self.status.setText(
+            tr("Cloud check finished: %d update(s) available.") % available)
+
+    def _cloud_upgrade(self):
+        marked = self._marked_connected_channels()
+        if not marked:
+            self.status.setText(tr("Mark at least one connected IPC channel."))
+            return
+        ready = []
+        for channel in marked:
+            result = self._cloud.get(channel["channel"])
+            if not result:
+                continue
+            reply = result.get("reply") if isinstance(result, dict) else None
+            ret = reply.get("Ret") if isinstance(reply, dict) else None
+            value = self._cloud_object(result)
+            if (ret == 100 and self._cloud_has_update(value)
+                    and not self._cloud_same_as_local(
+                        channel["channel"], value)):
+                ready.append(channel)
+        if not ready:
+            QMessageBox.information(
+                self, tr("IPC upgrade"),
+                tr("No cloud update is available for the marked channels."))
+            return
+        names = ", ".join(
+            channel["name"] for channel in ready[:4])
+        if len(ready) > 4:
+            names += ", ..."
+        answer = QMessageBox.question(
+            self, tr("Cloud upgrade"),
+            tr("Start the cloud upgrade for %d marked IPC(s)?\n\n%s\n\n"
+               "The cameras will reboot after the upgrade.") % (
+                   len(ready), names))
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        for index, channel in enumerate(ready):
+            row = self._row_for_channel(channel["channel"])
+            self._set_cell(row, self.COL_STATUS, tr("Queued..."),
+                           "#EF6C00")
+            if index == 0:
+                self._set_cell(row, self.COL_STATUS,
+                               tr("Cloud upgrade..."), "#EF6C00")
+                self._start(
+                    "ipc_cloud_upgrade", self._on_cloud_upgrade,
+                    changes={"channel": channel["channel"]},
+                    active_channel=channel["channel"])
+            else:
+                self._queue.append((
+                    "ipc_cloud_upgrade", self._on_cloud_upgrade,
+                    {"channel": channel["channel"]}, None,
+                    channel["channel"]))
+
+    def _cancel_pending_cloud(self):
+        for pending in self._queue:
+            pending_channel = pending[4]
+            if pending_channel is None:
+                continue
+            pending_row = self._row_for_channel(pending_channel)
+            self._set_cell(pending_row, self.COL_STATUS,
+                           tr("Cancelled"), "#C62828")
+        self._queue.clear()
+
+    def _on_cloud_upgrade(self, payload):
+        result = (payload.get("ipc_cloud_upgrade")
+                  if isinstance(payload, dict) else None)
+        if not isinstance(result, dict):
+            return
+        channel = result.get("channel")
+        row = self._row_for_channel(channel)
+        self._active_channel = None
+        reply = result.get("reply") or {}
+        ret = result.get("ret")
+        if ret is None:
+            ret = reply.get("Ret") if isinstance(reply, dict) else None
+        if ret is not None:
+            try:
+                ret = int(ret)
+            except (TypeError, ValueError):
+                pass
+        state = result.get("state")
+        if state is None:
+            state = reply.get("State") if isinstance(reply, dict) else None
+        stage = result.get("stage")
+        msgid = result.get("msgid")
+        detail = ""
+        if state is not None:
+            detail = " (%s)" % self._state_text(state)
+        state_terminal = self._terminal_state(state)
+        ret_progress = (
+            isinstance(ret, int) and 0 <= ret <= 100)
+        hard_error = (
+            ret is not None
+            and ret not in self.OK_CODES
+            and (stage == "start" or not ret_progress))
+        if ret == 0x206:
+            self._set_cell(row, self.COL_STATUS,
+                           tr("Latest firmware"), "#2E7D32")
+            self.status.setText(
+                tr("The NVR reports no update for this channel."))
+            return
+        if hard_error or (stage == "start" and ret is None):
+            self._set_cell(row, self.COL_STATUS,
+                           self._error_text(ret), "#C62828")
+            message = tr("Cloud upgrade failed: %s") % self._error_text(ret)
+            if stage == "start":
+                self._cancel_pending_cloud()
+                message += " " + tr("Remaining channels cancelled.")
+            self.status.setText(message)
+            return
+        if stage in ("no-progress", "timeout"):
+            if stage == "timeout":
+                self._set_cell(row, self.COL_STATUS,
+                               tr("Timed out"), "#C62828")
+                self.status.setText(tr(
+                    "Cloud upgrade timed out; the remaining channels "
+                    "were cancelled.") + detail)
+            else:
+                self._set_cell(row, self.COL_STATUS,
+                               tr("No progress"), "#EF6C00")
+                self.status.setText(tr(
+                    "Cloud upgrade started, but the NVR did not report "
+                    "progress.") + detail)
+            self._cancel_pending_cloud()
+            return
+        if msgid == 2258 or stage == "finish":
+            if (ret in self.OK_CODES or ret is None
+                    or state_terminal):
+                self._set_cell(row, self.COL_STATUS,
+                               tr("Cloud upgrade finished"), "#2E7D32")
+                self.status.setText(
+                    tr("Cloud upgrade finished.") + detail)
+                self.progress.setValue(100)
+            else:
+                self._set_cell(row, self.COL_STATUS,
+                               self._error_text(ret), "#C62828")
+                message = (tr("Cloud upgrade failed: %s")
+                           % self._error_text(ret))
+                self._cancel_pending_cloud()
+                self.status.setText(
+                    message + " " + tr("Remaining channels cancelled."))
+            return
+        self._set_cell(row, self.COL_STATUS,
+                       tr("Cloud upgrade started"), "#2E7D32")
+        self.status.setText(
+            tr("Cloud upgrade started. The camera will reboot.") + detail)
+
+    def _local_upgrade(self):
+        marked = self._marked_connected_channels()
+        if not marked:
+            self.status.setText(tr("Mark at least one connected IPC channel."))
+            return
+        settings = QSettings("xmdm3", "xmdms")
+        start_dir = settings.value("ipc_firmware_dir", "", type=str)
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("Select IPC firmware"), start_dir,
+            tr("Firmware files (*.bin *.img *.zip);;All files (*)"))
+        if not path:
+            return
+        settings.setValue("ipc_firmware_dir", os.path.dirname(path))
+        try:
+            size = os.path.getsize(path)
+        except OSError as error:
+            QMessageBox.warning(self, tr("IPC upgrade"), str(error))
+            return
+        if size <= 0:
+            QMessageBox.warning(
+                self, tr("IPC upgrade"),
+                tr("The selected firmware file is empty."))
+            return
+        names = ", ".join(channel["name"] for channel in marked[:4])
+        if len(marked) > 4:
+            names += ", ..."
+        answer = QMessageBox.question(
+            self, tr("Local IPC upgrade"),
+            tr("Send %s (%s) to %d marked IPC(s)?\n\n%s\n\n"
+               "The NVR will forward the firmware to the cameras. "
+               "The cameras will reboot after the upgrade.") % (
+                   os.path.basename(path), self._size_text(size),
+                   len(marked), names))
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        for index, channel in enumerate(marked):
+            row = self._row_for_channel(channel["channel"])
+            self._set_cell(row, self.COL_STATUS, tr("Queued..."),
+                           "#EF6C00")
+            if index == 0:
+                self._set_cell(row, self.COL_STATUS,
+                               tr("Uploading..."), "#EF6C00")
+                self.progress.setValue(0)
+                self._start(
+                    "ipc_file_upgrade", self._on_local_upgrade,
+                    changes={"channel": channel["channel"],
+                             "filename": path},
+                    active_channel=channel["channel"])
+            else:
+                self._queue.append((
+                    "ipc_file_upgrade", self._on_local_upgrade,
+                    {"channel": channel["channel"], "filename": path},
+                    None, channel["channel"]))
+
+    def _on_local_upgrade(self, payload):
+        result = (payload.get("ipc_file_upgrade")
+                  if isinstance(payload, dict) else None)
+        if not isinstance(result, dict):
+            return
+        channel = result.get("channel")
+        row = self._row_for_channel(channel)
+        self._active_channel = None
+        reply = result.get("reply") or {}
+        ret = reply.get("Ret") if isinstance(reply, dict) else None
+        stage = result.get("stage")
+        if ret in self.OK_CODES:
+            if stage == "finish":
+                self._set_cell(row, self.COL_STATUS,
+                               tr("Upload complete"), "#2E7D32")
+                self.status.setText(
+                    tr("Firmware sent to the camera. "
+                       "It is rebooting after the upgrade."))
+                self.progress.setValue(100)
+            else:
+                self._set_cell(row, self.COL_STATUS,
+                               tr("Uploading..."), "#EF6C00")
+        else:
+            self._set_cell(row, self.COL_STATUS,
+                           self._error_text(ret), "#C62828")
+            self.status.setText(
+                tr("IPC upgrade failed: %s") % self._error_text(ret))
+            self.progress.setVisible(False)
+
+    def closeEvent(self, event):
+        self._closing = True
+        self._queue.clear()
+        thread = self._thread
+        self._thread = None
+        if thread is not None:
+            thread.cancel()
             thread.wait(10000)
             thread.deleteLater()
         super().closeEvent(event)
@@ -14131,6 +16302,13 @@ class MainWindow(QMainWindow):
         self.system_sync_button.clicked.connect(self._system_sync_time)
         self.system_channels_button = QPushButton("Digital channels")
         self.system_channels_button.clicked.connect(self._open_channels)
+        self.system_ipc_upgrade_button = QPushButton(tr("IPC Upgrade"))
+        self.system_ipc_upgrade_button.setToolTip(
+            "Read IPC firmware versions, check the cloud, or upload a "
+            "firmware file through this NVR.")
+        self.system_ipc_upgrade_button.setEnabled(False)
+        self.system_ipc_upgrade_button.clicked.connect(
+            self._open_system_ipc_upgrade)
         self.system_reboot_button = QPushButton("Reboot")
         self.system_reboot_button.clicked.connect(self._system_reboot)
         self.system_import_button = QPushButton("Import config")
@@ -14326,6 +16504,7 @@ class MainWindow(QMainWindow):
         time_row.addLayout(sync_block, 1)
         left_buttons.addLayout(time_row)
         left_buttons.addWidget(self.system_channels_button)
+        left_buttons.addWidget(self.system_ipc_upgrade_button)
         left_buttons.addWidget(self.system_reboot_button)
         self.system_qr_label = QLabel()
         self.system_qr_label.setFixedSize(210, 210)
@@ -16853,6 +19032,7 @@ class MainWindow(QMainWindow):
 
     def _set_system_busy(self, busy):
         for widget in (self.system_sync_button, self.system_channels_button,
+                       self.system_ipc_upgrade_button,
                        self.system_reboot_button, self.system_import_button,
                        self.system_export_button, self.system_reset_button,
                        self.system_logs_button, self.system_erase_logs_button,
@@ -16868,6 +19048,30 @@ class MainWindow(QMainWindow):
         button.setEnabled(
             self._connected_identity is not None
             and self._channel_count > 1)
+        ipc_button = getattr(
+            self, "system_ipc_upgrade_button", None)
+        if ipc_button is None:
+            return
+        device = None
+        if self._connected_identity is not None:
+            device = self._device_by_identity(self._connected_identity)
+        kind = self._device_kind(device)
+        ipc_button.setEnabled(
+            kind is not None and kind not in (0, 7))
+
+    @staticmethod
+    def _device_kind(device):
+        if not isinstance(device, dict):
+            return None
+        device_type = device.get("device_type")
+        if device_type is None:
+            raw = device.get("raw")
+            if isinstance(raw, dict):
+                device_type = raw.get("DeviceType")
+        try:
+            return int(device_type)
+        except (TypeError, ValueError):
+            return None
 
     def _update_netip_controls(self):
         button = getattr(self, "netip_cancel_button", None)
@@ -19121,6 +21325,31 @@ class MainWindow(QMainWindow):
         dialog.show()
         self._message("Digital channels: %s" % (device.get("ip") or ""))
 
+    def _open_system_ipc_upgrade(self):
+        device = self._system_target()
+        if not isinstance(device, dict):
+            self._message("No device selected — pick a table row first.")
+            return
+        kind = self._device_kind(device)
+        if kind is None:
+            self._message(
+                "Device type is unknown; connect and fetch settings first.")
+            return
+        if kind in (0, 7):
+            self._message(
+                "IPC Upgrade is only available through an NVR or DVR.")
+            return
+        for child in self.findChildren(IpcUpgradeDialog):
+            child.raise_()
+            child.activateWindow()
+            return
+        username, password = self._device_credentials(device)
+        dialog = IpcUpgradeDialog(
+            device, username, password, parent=self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
+        self._message("IPC upgrade: %s" % (device.get("ip") or ""))
+
     def _system_reboot(self):
         device = self._system_target()
         if not isinstance(device, dict):
@@ -20213,6 +22442,17 @@ class MainWindow(QMainWindow):
         self._message("Network config: " + (", ".join(summary) if summary else "nothing to set"))
         pending = self._pending_network
         device = pending[0] if pending else None
+        old_address = (str(device.get("ip") or "").strip()
+                       if isinstance(device, dict) else "")
+        new_address = str(pending[1] or "").strip() if pending else ""
+        if new_address and new_address != old_address:
+            # The address is applied by the UDP IP-set request below; the
+            # device reconnects at the new address, so a reboot is not
+            # needed (and would be impossible to answer from the old one).
+            self._message(
+                "Network config saved; the address will change to %s."
+                % new_address)
+            return
         self._check_reboot_required(results, device)
 
     def _on_network_config_failed(self, text):
@@ -20263,7 +22503,7 @@ class MainWindow(QMainWindow):
         self._message("Device replied: Ret=%s (%s)" % (ret, text))
         target = self._ipset_target
         self._ipset_target = None
-        if ret != 100 or target is None:
+        if ret not in (100, 150, 515) or target is None:
             return
         device, address, submask, gateway = target
         if not address:

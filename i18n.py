@@ -465,6 +465,95 @@ RU = {
     "Search type:": "Тип поиска:",
     "Provision IP": "Назначить IP",
     "Add all IPC": "Добавить все IPC",
+    "IPC Upgrade": "Обновление IPC",
+    "IPC upgrade": "Обновление IPC",
+    "Build date": "Дата сборки",
+    "Cloud ID": "Cloud ID",
+    "Cloud": "Облако",
+    "Refresh versions": "Обновить версии",
+    "Check selected": "Проверить выбранный",
+    "Check marked": "Проверить отмеченные",
+    "Check all": "Проверить все",
+    "Select all": "Выбрать все",
+    "Local upgrade...": "Локальное обновление...",
+    "Queued...": "В очереди...",
+    "Cancelled": "Отменено",
+    "Remaining channels cancelled.": "Оставшиеся каналы отменены.",
+    "Waiting": "Ожидание",
+    "Ready": "Готово",
+    "Disabled": "Отключено",
+    "No connected IPC channels.": "Нет подключённых каналов IPC.",
+    "No version info": "Нет данных о версии",
+    "Latest firmware": "Последняя прошивка",
+    "Uploading...": "Загрузка...",
+    "Upload complete": "Загрузка завершена",
+    "Cloud upgrade...": "Облачное обновление...",
+    "Cloud upgrade started": "Облачное обновление запущено",
+    "Cloud upgrade finished": "Облачное обновление завершено",
+    "Cloud upgrade finished.": "Облачное обновление завершено.",
+    "Downloading %d%%": "Загрузка %d%%",
+    "Upgrading %d%%": "Обновление %d%%",
+    "Download: %d%%": "Загрузка: %d%%",
+    "Upgrade: %d%%": "Обновление: %d%%",
+    "Progress %d%%": "Прогресс %d%%",
+    "Downloading": "Загрузка",
+    "Sending file": "Отправка файла",
+    "File sent": "Файл отправлен",
+    "Upgrading": "Обновление",
+    "Upgrade complete": "Обновление завершено",
+    "Complete": "Готово",
+    "Verifying": "Проверка",
+    "Verify complete": "Проверка завершена",
+    "In progress %d%%": "Выполняется %d%%",
+    "State: %s": "Состояние: %s",
+    "No progress": "Нет прогресса",
+    "Timed out": "Время истекло",
+    "Waiting for NVR...": "Ожидание NVR...",
+    "Waiting for the NVR to report upgrade progress...":
+        "Ожидание отчёта NVR о прогрессе обновления...",
+    "Cloud upgrade timed out; the remaining channels were cancelled.":
+        "Время облачного обновления истекло; оставшиеся каналы отменены.",
+    "Cloud upgrade started, but the NVR did not report progress.":
+        "Облачное обновление запущено, но NVR не сообщает о прогрессе.",
+    "The NVR reports no update for this channel.":
+        "NVR сообщает, что для этого канала обновления нет.",
+    "No reply": "Нет ответа",
+    "error": "ошибка",
+    "No IPC channels found.": "Каналы IPC не найдены.",
+    "Loading IPC channels": "Загрузка каналов IPC",
+    "Connecting to NVR for IPC upgrade":
+        "Подключение к NVR для обновления IPC",
+    "Select IPC firmware": "Выберите прошивку IPC",
+    "The selected firmware file is empty.":
+        "Выбранный файл прошивки пуст.",
+    "Cloud check finished: %d update(s) available.":
+        "Проверка облака завершена: доступно обновлений — %d.",
+    "Versions read for %d channel(s).":
+        "Версии прочитаны для каналов: %d.",
+    "Check the cloud for this channel first.":
+        "Сначала проверьте облако для этого канала.",
+    "No cloud update is available for this channel.":
+        "Для этого канала нет облачного обновления.",
+    "Mark at least one connected IPC channel.":
+        "Отметьте хотя бы один подключённый канал IPC.",
+    "No cloud update is available for the marked channels.":
+        "Для отмеченных каналов нет облачного обновления.",
+    "Cloud upgrade failed: %s": "Облачное обновление не удалось: %s",
+    "IPC upgrade failed: %s": "Обновление IPC не удалось: %s",
+    "Cloud upgrade started. The camera will reboot.":
+        "Облачное обновление запущено. Камера перезагрузится.",
+    "Firmware sent to the camera. It is rebooting after the upgrade.":
+        "Прошивка отправлена камере. После обновления она перезагрузится.",
+    "Start the cloud upgrade for %d marked IPC(s)?\n\n%s\n\n"
+    "The cameras will reboot after the upgrade.":
+        "Запустить облачное обновление для %d отмеченных IPC?\n\n%s\n\n"
+        "После обновления камеры перезагрузятся.",
+    "Send %s (%s) to %d marked IPC(s)?\n\n%s\n\n"
+    "The NVR will forward the firmware to the cameras. "
+    "The cameras will reboot after the upgrade.":
+        "Отправить %s (%s) в %d отмеченных IPC?\n\n%s\n\n"
+        "NVR передаст прошивку камерам. "
+        "После обновления камеры перезагрузятся.",
     "Add to channels": "Добавить в каналы",
     "Change network settings...": "Изменить сетевые настройки...",
     "Save image...": "Сохранить изображение...",
@@ -510,6 +599,12 @@ PREFIXES = (
     ("New commits available on ", "Новые коммиты в "),
     ("Latest commit: ", "Последний коммит: "),
     ("Digital channels — ", "Цифровые каналы — "),
+    ("IPC upgrade — ", "Обновление IPC — "),
+    ("Reading IPC channel ", "Чтение канала IPC "),
+    ("Checking cloud firmware for channel ", "Проверка облачной прошивки для канала "),
+    ("Uploading IPC channel ", "Загрузка IPC канала "),
+    ("Starting IPC upgrade on channel ", "Запуск обновления IPC для канала "),
+    ("Finalizing IPC upgrade on channel ", "Завершение обновления IPC для канала "),
     ("Change password — ", "Сменить пароль — "),
     ("Network settings — ", "Сетевые настройки — "),
     ("Connected: ", "Подключено: "),
