@@ -2064,7 +2064,7 @@ class NetipThread(QThread):
 
     @staticmethod
     def _channel_map_matches(expected, actual):
-        if not isinstance(actual, list) or len(actual) != len(expected):
+        if not isinstance(actual, list) or len(actual) < len(expected):
             return False
 
         def decoder(entry):
@@ -2085,7 +2085,12 @@ class NetipThread(QThread):
                     continue
                 return False
             for key in ("IPAddress", "Port", "Channel"):
-                if str(want_decoder.get(key)) != str(have_decoder.get(key)):
+                want_value = want_decoder.get(key)
+                have_value = have_decoder.get(key)
+                if key == "IPAddress":
+                    want_value = format_ipv4(want_value)
+                    have_value = format_ipv4(have_value)
+                if str(want_value) != str(have_value):
                     return False
         return True
 
@@ -3105,7 +3110,12 @@ class NetipThread(QThread):
                     {"Keyboard": up if isinstance(up, dict) else down})
                 return
             if action == "remote_devices":
+                try:
+                    system = camera.get_system_info()
+                except Exception:
+                    system = {}
                 self.fetched.emit({
+                    "system": system,
                     "remote_devices": camera.get_command("NetWork.RemoteDeviceV3", 1042),
                     "channel_titles": self._read_list(camera, "ChannelTitle", 1048),
                     "time_syn": self._read_list(camera, "NetWork.DigTimeSyn", 1042),
@@ -3133,6 +3143,13 @@ class NetipThread(QThread):
                 results = {}
 
                 def set_config(name, data, code):
+                    if os.environ.get("XM_IPC_DEBUG"):
+                        try:
+                            size = len(json.dumps(data, ensure_ascii=False))
+                        except (TypeError, ValueError):
+                            size = -1
+                        _ipc_debug("config set %s code=%s bytes=%s" % (
+                            name, code, size))
                     try:
                         return camera.set_command(name, data, code)
                     except Exception as error:
@@ -3147,12 +3164,32 @@ class NetipThread(QThread):
                             reply = set_config(name, data, code)
                     return reply
 
-                results["RemoteDeviceV3"] = set_config(
-                    "NetWork.RemoteDeviceV3",
-                    changes.get("channels") or [], 1040)
-                map_reply = results["RemoteDeviceV3"]
-                map_ret = (map_reply.get("Ret")
-                           if isinstance(map_reply, dict) else None)
+                items = changes.get("channel_items")
+                map_ret = 100
+                if items is not None:
+                    for index, entry in items:
+                        if self._cancelled:
+                            return
+                        full_name = "NetWork.RemoteDeviceV3.[%d]" % int(index)
+                        reply = set_config(full_name, entry, 1040)
+                        ret = (reply.get("Ret")
+                               if isinstance(reply, dict) else None)
+                        if ret is None:
+                            results["RemoteDeviceV3"] = {
+                                "Ret": None, "Channel": index}
+                            map_ret = None
+                            break
+                        results[full_name] = reply
+                        if ret not in (100, 150, 515):
+                            map_ret = ret
+                            break
+                else:
+                    results["RemoteDeviceV3"] = set_config(
+                        "NetWork.RemoteDeviceV3",
+                        changes.get("channels") or [], 1040)
+                    map_reply = results["RemoteDeviceV3"]
+                    map_ret = (map_reply.get("Ret")
+                               if isinstance(map_reply, dict) else None)
                 if map_ret is None:
                     # Many recorders restart the digital-channel manager
                     # right after saving this key and drop the socket.
@@ -7600,10 +7637,16 @@ class DigitalChannelsDialog(QDialog):
         self._local_devices = []
         self._search_checked = set()
         self._remote_entries = []
+        self._remote_baseline = []
         self._channel_clipboard = None
         self._titles = []
         self._time_syn = []
         self._decode_param = []
+        self._titles_baseline = []
+        self._time_syn_baseline = []
+        self._decode_param_baseline = []
+        self._edited_titles = set()
+        self._filling_channels = False
         self._reload_pending = False
         self._applied_config = None
         self._subnet = str(device.get("subnet") or "")
@@ -7663,6 +7706,8 @@ class DigitalChannelsDialog(QDialog):
             self._channel_context_menu)
         self.channel_table.setEditTriggers(
             QTableWidget.EditTrigger.DoubleClicked | QTableWidget.EditTrigger.EditKeyPressed)
+        self.channel_table.itemChanged.connect(
+            self._on_channel_item_changed)
         self.channel_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.channel_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.channel_table.setAlternatingRowColors(True)
@@ -7899,13 +7944,32 @@ class DigitalChannelsDialog(QDialog):
             "local_search", self._on_local_devices,
             changes={"protocol": self.search_type_combo.currentText()})
 
+    def _on_channel_item_changed(self, item):
+        if self._filling_channels or item is None:
+            return
+        if item.column() == self.COL_NAME:
+            self._edited_titles.add(item.row())
+
     def _on_remote_devices(self, payload):
         devices = payload.get("remote_devices")
         if not isinstance(devices, list):
             QMessageBox.warning(self, "Digital channels",
                                 "Unexpected reply for NetWork.RemoteDeviceV3.")
             return
+        system = payload.get("system")
+        if not isinstance(system, dict):
+            system = {}
+        try:
+            dig_count = int(str(system.get("DigChannel") or 0), 0)
+        except (TypeError, ValueError):
+            dig_count = 0
+        # The recorder may expose a fixed-size array (for example 32 slots
+        # on a 16-channel model).  Slots after DigChannel are padding: their
+        # Decoder member is absent and writing them corrupts the config.
+        if 0 < dig_count < len(devices):
+            devices = devices[:dig_count]
         self._remote_entries = devices
+        self._remote_baseline = copy.deepcopy(devices)
         titles = payload.get("channel_titles")
         if not isinstance(titles, list):
             titles = []
@@ -7914,18 +7978,26 @@ class DigitalChannelsDialog(QDialog):
         self._time_syn = time_syn if isinstance(time_syn, list) else []
         decode_param = payload.get("decode_param")
         self._decode_param = decode_param if isinstance(decode_param, list) else []
+        self._titles_baseline = list(self._titles)
+        self._time_syn_baseline = copy.deepcopy(self._time_syn)
+        self._decode_param_baseline = copy.deepcopy(self._decode_param)
         table = self.channel_table
+        self._edited_titles.clear()
+        self._filling_channels = True
         table.setUpdatesEnabled(False)
-        table.setRowCount(len(devices))
-        for row, entry in enumerate(devices):
-            if not isinstance(entry, dict):
-                entry = {}
-            decoder = self._decoder(entry) or {}
-            title = self._titles[row] if row < len(self._titles) else None
-            time_syn_value = self._entry_value(self._time_syn, row, "TimeSyn")
-            delay_value = self._entry_value(self._decode_param, row, "deleyTimeMs")
-            self._fill_channel_row(row, entry, decoder, title, time_syn_value, delay_value)
-        table.setUpdatesEnabled(True)
+        try:
+            table.setRowCount(len(devices))
+            for row, entry in enumerate(devices):
+                if not isinstance(entry, dict):
+                    entry = {}
+                decoder = self._decoder(entry) or {}
+                title = self._titles[row] if row < len(self._titles) else None
+                time_syn_value = self._entry_value(self._time_syn, row, "TimeSyn")
+                delay_value = self._entry_value(self._decode_param, row, "deleyTimeMs")
+                self._fill_channel_row(row, entry, decoder, title, time_syn_value, delay_value)
+        finally:
+            self._filling_channels = False
+            table.setUpdatesEnabled(True)
         self._renumber_channels()
         if not self.subnet_input.text().strip():
             for row in range(table.rowCount()):
@@ -8386,13 +8458,29 @@ class DigitalChannelsDialog(QDialog):
         count = table.rowCount()
         digits = max(2, len(str(count)))
         position = table.verticalHeader().visualIndex(row) + 1
-        name = "%s%0*d" % (prefix, digits, position)
+        while len(self._titles) <= row:
+            self._titles.append("")
+        baseline_title = (self._titles_baseline[row]
+                          if row < len(self._titles_baseline) else "")
+        existing_title = self._titles[row] or baseline_title
+        if existing_title:
+            name = existing_title
+        else:
+            name = "%s%0*d" % (prefix, digits, position)
         if self.search_type_combo.currentText() == "ONVIF" or not self._is_xiongmai(device):
             protocol = "ONVIF"
         else:
             protocol = "NETIP"
         self._set_channel_enabled(row, True)
-        self._set_text_item(row, self.COL_NAME, name)
+        self._filling_channels = True
+        try:
+            self._set_text_item(row, self.COL_NAME, name)
+        finally:
+            self._filling_channels = False
+        if not existing_title:
+            self._edited_titles.add(row)
+        elif name == baseline_title:
+            self._edited_titles.discard(row)
         self._set_text_item(row, self.COL_IP, format_ipv4(device.get("HostIP")))
         self._set_text_item(row, self.COL_PORT, self._text(device.get("TCPPort") or 34567))
         self._set_check_item(row, self.COL_SYNC_RES, False)
@@ -8405,8 +8493,6 @@ class DigitalChannelsDialog(QDialog):
         self._set_text_item(row, self.COL_USER, "admin")
         self._set_text_item(row, self.COL_PASSWORD, "")
         self._set_text_item(row, self.COL_CONFNAME, host)
-        while len(self._titles) <= row:
-            self._titles.append("")
         while len(self._time_syn) <= row:
             self._time_syn.append({})
         while len(self._decode_param) <= row:
@@ -8664,18 +8750,24 @@ class DigitalChannelsDialog(QDialog):
             entry["SynchResolution"] = not self._cell_checked(row, self.COL_SYNC_RES)
             entry.pop("TimeSyn", None)
             entry.pop("deleyTimeMs", None)
-            titles.append(self._cell_text(row, self.COL_NAME))
+            title = self._cell_text(row, self.COL_NAME)
+            if row not in self._edited_titles:
+                if row < len(self._titles_baseline):
+                    title = self._titles_baseline[row]
+                # else: a row added after the fetch keeps its shown name
+            titles.append(title)
             time_syn_by_row[row] = self._combo_text(row, self.COL_SYNC_TIME)
             decode_param_by_row[row] = self._to_int(
                 self._combo_text(row, self.COL_DELAY), self.DELAY_DEFAULT)
             entry.setdefault("ConnType", "SINGLE")
             entry.setdefault("EnCheckTime", True)
-            # The device rejects/leaves a channel disconnected when this is
-            # 0x00000000.  Fetched disabled entries can contain zero, so a
-            # setdefault() would preserve the broken value on every re-apply.
-            entry["SingleConnId"] = "0x00000001"
             entry.setdefault("TourIntv", 10)
             ip = format_ipv4(self._cell_text(row, self.COL_IP))
+            # Only a live channel uses the single-connection slot.  Empty
+            # or disabled slots must keep 0, as in the NVR's own config;
+            # 1 with a null decoder makes some recorders crash.
+            entry["SingleConnId"] = (
+                "0x00000001" if (on and ip) else "0x00000000")
             raw_decoder = base.get("Decoder") if isinstance(base, dict) else None
             if isinstance(raw_decoder, list):
                 decoders = [dict(item) for item in raw_decoder
@@ -8685,8 +8777,11 @@ class DigitalChannelsDialog(QDialog):
             else:
                 decoders = []
             if not ip:
-                # Never persist an enabled decoder with an empty address.
-                entry["Decoder"] = None
+                # Never persist a decoder with an empty address.  Keep a
+                # missing Decoder member missing: the recorder uses that
+                # form for unconfigured slots.
+                if "Decoder" in entry:
+                    entry["Decoder"] = None
             else:
                 decoder = decoders[0] if decoders else {}
                 protocol = self._combo_text(row, self.COL_PROTOCOL)
@@ -8965,6 +9060,23 @@ class DigitalChannelsDialog(QDialog):
                 + "\n".join(problems[:12])
                 + ("\n..." if len(problems) > 12 else ""))
             return
+        baseline = self._remote_baseline
+        items = []
+        for index, entry in enumerate(config.get("channels") or []):
+            old = baseline[index] if index < len(baseline) else None
+            if old != entry:
+                items.append((index, entry))
+        config["channel_items"] = items
+        if not self._edited_titles:
+            # Titles are constructor data, not a bulk default: never
+            # overwrite names that were not explicitly edited.
+            config["titles"] = None
+        elif config.get("titles") == self._titles_baseline:
+            config["titles"] = None
+        if config.get("time_syn") == self._time_syn_baseline:
+            config["time_syn"] = None
+        if config.get("decode_param") == self._decode_param_baseline:
+            config["decode_param"] = None
         self._applied_config = config
         self._reload_pending = True
         self._start(
@@ -8992,7 +9104,7 @@ class DigitalChannelsDialog(QDialog):
                     problems.append("%s: invalid IP '%s'" % (label, ip))
             elif enabled:
                 problems.append("%s: enabled without an IP" % label)
-            if enabled and isinstance(decoder, dict):
+            if ip and isinstance(decoder, dict):
                 try:
                     port = int(decoder.get("Port"))
                 except (TypeError, ValueError):
@@ -9024,10 +9136,15 @@ class DigitalChannelsDialog(QDialog):
             want = cls._decoder(entry) or {}
             have = cls._decoder(got) or {}
             for key in ("IPAddress", "Port", "Channel"):
-                if want.get(key) != have.get(key):
+                want_value = want.get(key)
+                have_value = have.get(key)
+                if key == "IPAddress":
+                    want_value = format_ipv4(want_value)
+                    have_value = format_ipv4(have_value)
+                if want_value != have_value:
                     problems.append(
                         "%s: %s is %r, expected %r" % (
-                            label, key, have.get(key), want.get(key)))
+                            label, key, have_value, want_value))
                     break
         return problems
 
