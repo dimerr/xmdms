@@ -2920,6 +2920,7 @@ class NetipThread(QThread):
                 read("av_encode", "Simplify.Encode",
                      source=lambda: None if dig_channels else camera.get_command(
                          "Simplify.Encode", 1042))
+                payload["login_device_type"] = getattr(camera, "devtype", None)
                 self.fetched.emit(payload)
                 return
             if action == "set_channel_title":
@@ -19284,11 +19285,20 @@ class MainWindow(QMainWindow):
         if device_type is None:
             raw = device.get("raw")
             if isinstance(raw, dict):
-                device_type = raw.get("DeviceType")
+                device_type = (raw.get("DeviceType")
+                               or raw.get("LoginDeviceType"))
         try:
             return int(device_type)
         except (TypeError, ValueError):
+            pass
+        text = str(device_type or "").strip().lower()
+        if not text:
             return None
+        if "ipc" in text:
+            return 7 if "wifi" in text or "wireless" in text else 0
+        if any(word in text for word in ("nvr", "dvr", "hvr")):
+            return 4
+        return None
 
     def _update_netip_controls(self):
         button = getattr(self, "netip_cancel_button", None)
@@ -21612,10 +21622,17 @@ class MainWindow(QMainWindow):
                                     or target.get("version") or "")
             target["build_date"] = normalize_build_time(
                 info.get("BuildTime") or target.get("build_date"))
+            login_type = payload.get("login_device_type")
+            if login_type:
+                raw["LoginDeviceType"] = login_type
             if target.get("device_type") is None:
                 target["device_type"] = (info.get("DeviceType")
                                          if info.get("DeviceType") is not None
                                          else common.get("DeviceType"))
+                if target["device_type"] is None and login_type:
+                    # Some HVR/NVR firmware omits DeviceType from SystemInfo
+                    # and NetWork.NetCommon; the login reply still has it.
+                    target["device_type"] = login_type
             target["http_port"] = common.get("HttpPort") or target.get("http_port")
             # Keep the port used to reach the device. Behind port forwarding
             # it differs from the device's internal TCPPort, and overwriting
@@ -21661,6 +21678,8 @@ class MainWindow(QMainWindow):
             device_type = info.get("DeviceType")
             if device_type is None:
                 device_type = common.get("DeviceType")
+            if device_type is None:
+                device_type = payload.get("login_device_type")
             self.system_type_edit.setText(
                 "" if device_type is None else self._device_type_name(device_type))
             age_source = info.get("BuildTime") or (
